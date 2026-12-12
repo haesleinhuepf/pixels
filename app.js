@@ -172,7 +172,7 @@ $('download').onclick = async () => {
   const blob = await stateBlob();
   if (!blob) return status('Could not encode the image.');
   const url = URL.createObjectURL(blob), link = document.createElement('a');
-  link.href = url; link.download = 'warp-image.png'; link.click();
+  link.href = url; link.download = 'pixels-image.png'; link.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
   status('PNG downloaded.');
 };
