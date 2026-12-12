@@ -63,6 +63,17 @@
         </div>
       </div>
 
+      <div id="crop-menu" class="menu" hidden>
+        <div class="chips">
+          <button id="crop-ccw">⟲ Rotate counter-clockwise</button>
+          <button id="crop-cw">⟳ Rotate clockwise</button>
+          <button id="crop-flip-h">⇆ Flip horizontally</button>
+          <button id="crop-flip-v">⇅ Flip vertically</button>
+          <button id="crop-apply" class="shutter">Apply</button>
+        </div>
+        <p class="ai-note">Drag on the image to select the area to keep; drag inside it to move it or at a corner to resize it.</p>
+      </div>
+
       <div id="style-menu" class="menu" hidden>
         <div class="chips">
           <label class="ai-style">Style
@@ -114,6 +125,7 @@
     <div class="toolbar">
       <button id="tool-camera" data-menu="camera-menu"><span>📷</span>Camera</button>
       <button data-menu="filter-menu" data-needs-image><span>◉</span>Filters</button>
+      <button data-menu="crop-menu" data-needs-image><span>✂</span>Crop</button>
       <button id="tool-warp" data-needs-image><span>✧</span>Warp</button>
       <button data-menu="style-menu" data-needs-image><span>✺</span>Style</button>
       <button data-menu="remove-menu" data-needs-image><span>⌫</span>Remove</button>
@@ -134,6 +146,7 @@
     <ul>
       <li><b>Camera</b> takes a photo; <b>Switch camera</b> toggles between cameras; <b>Add scene</b> stitches several overlapping photos using your phone's motion sensors; <b>Upload image</b> opens a picture from your device.</li>
       <li><b>Filters</b> preview live while you move the slider. <b>Apply</b> keeps the result.</li>
+      <li><b>Crop</b>: drag a rectangle on the image, rotate or flip it, then <b>Apply</b> to keep the result in the undo history.</li>
       <li><b>Warp</b>: drag on the image to push pixels around.</li>
       <li><b>Style</b> repaints the image in a neural art style.</li>
       <li><b>Remove</b>: tap an object to select it with SAM, then remove it with AI inpainting.</li>

@@ -21,6 +21,7 @@ let warpMode = false, dragStart = null, warpQueue = Promise.resolve();
 let aiMode = null, aiPoints = [], selectedMask = null, segmentRequest = 0;
 let samReady = false, samLoading = false, counting = false, countResult = null, countRequest = 0;
 let countBase = null, countState = null; // image before counting, and the annotated history state
+let cropMode = false, cropImage = null, cropRect = null, cropDrag = null; // rotated/flipped preview and selection
 const SAM_MENUS = new Set(['remove-menu', 'count-menu']);
 
 let statusTimer;
@@ -72,6 +73,7 @@ function goTo(index) {
   draw(currentState());
   imageChanged();
   updateHistoryButtons();
+  if (cropMode) startCrop();
   return true;
 }
 
@@ -103,6 +105,7 @@ $('reset').onclick = () => {
   if (!hasImage || currentState() === original) return;
   closeFilter();
   pushState(original);
+  if (cropMode) startCrop();
   status('Reset to the original image. Use undo to go back.');
 };
 window.addEventListener('keydown', event => {
@@ -118,6 +121,7 @@ function leaveTools() {
   closeFilter();
   warpMode = false; dragStart = null; canvas.style.cursor = '';
   setAiMode(null); clearSelection();
+  endCrop();
   stopCamera();
 }
 
@@ -135,6 +139,10 @@ document.querySelectorAll('[data-menu]').forEach(button => button.addEventListen
   leaveTools();
   setMenu(wasOpen ? null : id);
   if (!wasOpen && id === 'camera-menu') startCamera();
+  if (!wasOpen && id === 'crop-menu' && hasImage) {
+    startCrop();
+    status('Drag on the image to choose the area to keep, then Apply.');
+  }
   if (!wasOpen && SAM_MENUS.has(id) && samReady) {
     setAiMode(1);
     status(id === 'count-menu' ? 'Tap one example object to count.' : 'Tap the object you want to remove.');
@@ -399,16 +407,22 @@ $('cancel').onclick = () => { closeFilter(); status('Filter discarded.'); };
 
 // ---------- Warp & canvas pointer input ----------
 
-function point(event) {
-  // The canvas is scaled with object-fit: contain, so account for letterboxing.
+// Screen pixels per image pixel (the canvas is scaled with object-fit: contain).
+function displayScale() {
   const rect = canvas.getBoundingClientRect();
-  const scale = Math.min(rect.width / canvas.width, rect.height / canvas.height);
+  return Math.min(rect.width / canvas.width, rect.height / canvas.height) || 1;
+}
+
+function point(event) {
+  // Account for the letterboxing of object-fit: contain.
+  const rect = canvas.getBoundingClientRect(), scale = displayScale();
   const offsetX = (rect.width - canvas.width * scale) / 2, offsetY = (rect.height - canvas.height * scale) / 2;
   return { x: (event.clientX - rect.left - offsetX) / scale, y: (event.clientY - rect.top - offsetY) / scale };
 }
 const insideImage = p => p.x >= 0 && p.y >= 0 && p.x < canvas.width && p.y < canvas.height;
 
 canvas.addEventListener('pointerdown', event => {
+  if (cropMode) { cropPointerDown(event); return; }
   if (aiMode !== null) {
     if (counting) return;
     const p = point(event);
@@ -420,7 +434,9 @@ canvas.addEventListener('pointerdown', event => {
   if (!warpMode) return;
   dragStart = point(event); canvas.setPointerCapture(event.pointerId);
 });
+canvas.addEventListener('pointermove', event => { if (cropMode) cropPointerMove(event); });
 canvas.addEventListener('pointerup', event => {
+  if (cropMode) { cropPointerUp(); return; }
   if (!warpMode || !dragStart) return;
   const start = dragStart, end = point(event);
   dragStart = null;
@@ -431,7 +447,139 @@ canvas.addEventListener('pointerup', event => {
     pushState(result);
   }).catch(() => status('Image warping failed.'));
 });
-canvas.addEventListener('pointercancel', () => { dragStart = null; });
+canvas.addEventListener('pointercancel', () => { dragStart = null; if (cropMode) cropPointerUp(); });
+
+// ---------- Crop, rotate & flip ----------
+
+const fullRect = image => ({ x: 0, y: 0, w: image.width, h: image.height });
+
+function startCrop() {
+  if (!hasImage) return;
+  cropMode = true; cropDrag = null;
+  cropImage = currentState(); cropRect = fullRect(cropImage);
+  canvas.style.cursor = 'crosshair';
+  renderCrop();
+}
+
+function endCrop() {
+  if (!cropMode) return;
+  cropMode = false; cropDrag = null; canvas.style.cursor = '';
+  if (cropImage !== currentState() && hasImage) draw(currentState());
+  cropImage = cropRect = null;
+  maskCtx.clearRect(0, 0, maskCanvas.width, maskCanvas.height);
+  maskCanvas.style.display = 'none';
+}
+
+function renderCrop() {
+  draw(cropImage);
+  const { width, height } = cropImage, { x, y, w, h } = cropRect, unit = 1 / displayScale();
+  maskCanvas.width = width; maskCanvas.height = height;
+  maskCtx.fillStyle = '#0b0b14a6';
+  maskCtx.fillRect(0, 0, width, height);
+  maskCtx.clearRect(x, y, w, h);
+  maskCtx.strokeStyle = '#fff'; maskCtx.lineWidth = 2 * unit;
+  maskCtx.strokeRect(x, y, w, h);
+  const size = 12 * unit;
+  maskCtx.fillStyle = '#b394ff';
+  [[x, y], [x + w, y], [x, y + h], [x + w, y + h]].forEach(([cx, cy]) => maskCtx.fillRect(cx - size / 2, cy - size / 2, size, size));
+  maskCanvas.style.display = 'block';
+}
+
+const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
+const clampPoint = p => ({ x: clamp(p.x, 0, cropImage.width), y: clamp(p.y, 0, cropImage.height) });
+const rectFrom = (a, b) => ({ x: Math.min(a.x, b.x), y: Math.min(a.y, b.y), w: Math.abs(b.x - a.x), h: Math.abs(b.y - a.y) });
+
+// What a pointer at p would grab: a corner (to resize), the inside (to move) or nothing (draw anew).
+function cropHit(p) {
+  const { x, y, w, h } = cropRect, tolerance = 24 / displayScale();
+  const corners = [[x, y, x + w, y + h], [x + w, y, x, y + h], [x, y + h, x + w, y], [x + w, y + h, x, y]];
+  for (const [cx, cy, ax, ay] of corners) {
+    if (Math.abs(p.x - cx) <= tolerance && Math.abs(p.y - cy) <= tolerance) return { mode: 'resize', anchor: { x: ax, y: ay } };
+  }
+  if (p.x > x && p.x < x + w && p.y > y && p.y < y + h) return { mode: 'move', dx: p.x - x, dy: p.y - y };
+  return null;
+}
+
+function cropPointerDown(event) {
+  const p = point(event);
+  cropDrag = cropHit(p) || { mode: 'resize', anchor: clampPoint(p) };
+  canvas.setPointerCapture(event.pointerId);
+}
+
+function cropPointerMove(event) {
+  const p = point(event);
+  if (!cropDrag) {
+    const hit = cropHit(p);
+    canvas.style.cursor = hit?.mode === 'move' ? 'move' : hit ? 'nwse-resize' : 'crosshair';
+    return;
+  }
+  if (cropDrag.mode === 'move') {
+    cropRect = { ...cropRect,
+      x: clamp(p.x - cropDrag.dx, 0, cropImage.width - cropRect.w),
+      y: clamp(p.y - cropDrag.dy, 0, cropImage.height - cropRect.h) };
+  } else {
+    cropRect = rectFrom(cropDrag.anchor, clampPoint(p));
+  }
+  renderCrop();
+}
+
+function cropPointerUp() {
+  if (!cropDrag) return;
+  cropDrag = null;
+  if (cropRect.w < 2 || cropRect.h < 2) cropRect = fullRect(cropImage); // a tap resets the selection
+  renderCrop();
+}
+
+// Build a transformed copy of an image; map(x, y) gives the destination pixel index.
+function transformImage(image, width, height, map) {
+  const out = new ImageData(width, height);
+  const src = new Uint32Array(image.data.buffer), dst = new Uint32Array(out.data.buffer);
+  for (let y = 0; y < image.height; y++) for (let x = 0; x < image.width; x++) dst[map(x, y)] = src[y * image.width + x];
+  return out;
+}
+
+const CROP_TRANSFORMS = {
+  'crop-cw': (image, r) => {
+    const H = image.height;
+    return [transformImage(image, H, image.width, (x, y) => x * H + (H - 1 - y)), { x: H - r.y - r.h, y: r.x, w: r.h, h: r.w }];
+  },
+  'crop-ccw': (image, r) => {
+    const W = image.width, H = image.height;
+    return [transformImage(image, H, W, (x, y) => (W - 1 - x) * H + y), { x: r.y, y: W - r.x - r.w, w: r.h, h: r.w }];
+  },
+  'crop-flip-h': (image, r) => {
+    const W = image.width;
+    return [transformImage(image, W, image.height, (x, y) => y * W + (W - 1 - x)), { ...r, x: W - r.x - r.w }];
+  },
+  'crop-flip-v': (image, r) => {
+    const W = image.width, H = image.height;
+    return [transformImage(image, W, H, (x, y) => (H - 1 - y) * W + x), { ...r, y: H - r.y - r.h }];
+  }
+};
+const CROP_MESSAGES = { 'crop-cw': 'Rotated clockwise.', 'crop-ccw': 'Rotated counter-clockwise.', 'crop-flip-h': 'Flipped horizontally.', 'crop-flip-v': 'Flipped vertically.' };
+
+Object.entries(CROP_TRANSFORMS).forEach(([id, transform]) => $(id).onclick = () => {
+  if (!cropMode) return;
+  [cropImage, cropRect] = transform(cropImage, cropRect);
+  renderCrop();
+  status(`${CROP_MESSAGES[id]} Tap Apply to keep it.`);
+});
+
+$('crop-apply').onclick = () => {
+  if (!cropMode) return;
+  const x = Math.round(cropRect.x), y = Math.round(cropRect.y);
+  const w = Math.max(1, Math.round(cropRect.x + cropRect.w) - x), h = Math.max(1, Math.round(cropRect.y + cropRect.h) - y);
+  const unchanged = cropImage === currentState() && w === cropImage.width && h === cropImage.height;
+  if (!unchanged) {
+    const source = document.createElement('canvas');
+    source.width = cropImage.width; source.height = cropImage.height;
+    const sourceCtx = source.getContext('2d', { willReadFrequently: true });
+    sourceCtx.putImageData(cropImage, 0, 0);
+    pushState(sourceCtx.getImageData(x, y, w, h));
+  }
+  leaveTools(); setMenu(null);
+  status(unchanged ? 'Nothing to crop.' : 'Crop applied. Use undo to go back.');
+};
 
 // ---------- AI ----------
 
