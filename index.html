@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <script>try{const s=+localStorage.getItem('guiScale');if(s>=0.5&&s<=2)document.documentElement.style.setProperty('--s',s)}catch{}</script>
+  <meta name="theme-color" content="#0b0b14">
+  <title>pixels — image editor in your pocket</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header>
+    <h1>⬛▪️◾ pixels</h1>
+    <div class="history">
+      <button id="reset" class="icon" title="Reset to original" aria-label="Reset to original" disabled>🔄</button>
+      <button id="undo" class="icon" title="Undo (Ctrl+Z)" aria-label="Undo" disabled>↩️</button>
+      <button id="redo" class="icon" title="Redo (Ctrl+Y)" aria-label="Redo" disabled>↪️</button>
+    </div>
+  </header>
+
+  <main class="workspace" aria-label="Image workspace">
+    <div id="empty" class="empty">
+      <span>⬛▪️◾</span>
+      <h2>Make something wonderful <br><i>with pixels</i></h2>
+      <p>Take a photo or open an image to get started.<br><br>Your images stay on this device until you clear the browser cache or delete them in the info menu.<br>Nothing is uploaded to the internet.</p>
+      <div class="empty-actions">
+        <button id="empty-camera">📷 Start camera</button>
+        <button id="upload" class="quiet">📂 Open image</button>
+      </div>
+      <p class="version">v<span  class="version" id="version">0.1.0</span></p>
+      <input id="file" type="file" accept="image/*" hidden>
+    </div>
+    <canvas id="canvas" aria-label="Editable image"></canvas>
+    <canvas id="mask-overlay" aria-hidden="true"></canvas>
+    <video id="video" playsinline autoplay muted hidden></video>
+    <p id="status" role="status" aria-live="polite"></p>
+  </main>
+
+  <nav aria-label="Editor tools">
+    <div class="panel">
+      <div id="camera-menu" class="menu" hidden>
+        <button id="capture" class="shutter">● Take photo</button>
+        <button id="camera-switch">🔁 Switch camera</button>
+        <button id="scene-start">Add scene</button>
+        <button id="scene-finish" hidden>Stitch scene</button>
+        <button id="camera-upload">🖼️ Upload image</button>
+      </div>
+
+      <div id="filter-menu" class="menu" hidden>
+        <div class="chips">
+          <button data-effect="brightness">Brightness</button><button data-effect="contrast">Contrast</button>
+          <button data-effect="gamma">Gamma</button><button data-effect="fisheye">Fisheye</button><button data-effect="edgeblur">Blur image borders</button>
+          <button data-effect="mean">Mean</button><button data-effect="median">Median</button>
+          <button data-effect="gaussian">Gaussian</button><button data-effect="min">Minimum</button>
+          <button data-effect="max">Maximum</button><button data-effect="tophat">Top-hat</button>
+        </div>
+        <div id="controls" class="controls" hidden>
+          <label><span id="amount-label">Strength</span>
+            <input id="amount" type="range" min="0" max="100" value="50">
+            <output id="amount-value">50</output>
+          </label>
+          <button id="apply">Apply</button>
+        </div>
+      </div>
+
+      <div id="crop-menu" class="menu" hidden>
+        <div class="chips">
+          <button id="crop-ccw">⟲ Rotate counter-clockwise</button>
+          <button id="crop-cw">⟳ Rotate clockwise</button>
+          <button id="crop-flip-h">⇆ Flip horizontally</button>
+          <button id="crop-flip-v">⇅ Flip vertically</button>
+          <button id="crop-apply" class="shutter">Apply</button>
+        </div>
+        <p class="ai-note">Drag on the image to select the area to keep; drag inside it to select a smaller area, at a corner to resize it or on its border to move it.</p>
+      </div>
+
+      <div id="style-menu" class="menu" hidden>
+        <div class="chips">
+          <label class="ai-style">Style
+            <select id="style-choice" aria-label="Neural style">
+              <option value="candy">Candy</option><option value="mosaic">Mosaic</option>
+              <option value="udnie">Udnie</option><option value="rain">Rain Princess</option>
+              <option value="pointilism">Pointillism</option>
+            </select>
+          </label>
+          <button id="stylize">Apply style · ~7 MB</button>
+        </div>
+        <p class="ai-note">The model downloads on first use and stays cached in this browser. Images are processed locally.</p>
+      </div>
+
+      <div id="remove-menu" class="menu" hidden>
+        <div class="chips">
+          <button data-sam="load">Load SAM 2.1 · ~80 MB</button>
+          <button data-sam="positive" disabled>Add object point</button>
+          <button data-sam="negative" disabled>Exclude point</button>
+          <button data-sam="clear" disabled>Clear selection</button>
+          <button id="inpaint" disabled>Remove selected object · ~200 MB</button>
+          <button id="remove-apply" class="shutter" disabled>Apply</button>
+        </div>
+        <p class="ai-note">Tap an object to select it, then remove it. You can remove several objects, then Apply to keep the result. Models download on first use and stay cached in this browser.</p>
+      </div>
+
+      <div id="count-menu" class="menu" hidden>
+        <div class="chips">
+          <button data-sam="load">Load SAM 2.1 · ~80 MB</button>
+          <button data-sam="positive" disabled>Add object point</button>
+          <button data-sam="negative" disabled>Exclude point</button>
+          <button data-sam="clear" disabled>Clear selection</button>
+        </div>
+        <div class="controls">
+          <label>Similarity
+            <input id="count-similarity" type="range" min="0" max="100" value="80">
+            <output id="count-similarity-value">80%</output>
+          </label>
+          <button id="count" disabled>Count similar objects</button>
+          <button id="count-apply" class="shutter" disabled>Apply</button>
+        </div>
+        <p class="ai-note">Tap one example object, then count. Lower similarity finds more objects; higher is stricter. Apply keeps the result.</p>
+      </div>
+
+      <div id="gallery-menu" class="menu" hidden>
+        <button id="save-gallery" data-needs-image>Save to gallery</button>
+        <button id="show-gallery">Show gallery</button>
+      </div>
+    </div>
+
+    <div class="toolbar">
+      <button id="tool-camera" data-menu="camera-menu"><span>📷</span>Camera</button>
+      <button data-menu="filter-menu" data-needs-image><span>◉</span>Filters</button>
+      <button data-menu="crop-menu" data-needs-image><span>✂</span>Crop</button>
+      <button id="tool-warp" data-needs-image><span>✧</span>Warp</button>
+      <button data-menu="style-menu" data-needs-image><span>✺</span>Style</button>
+      <div class="toolbar-break"></div>
+      <button data-menu="remove-menu" data-needs-image><span>⌫</span>Remove</button>
+      <button data-menu="count-menu" data-needs-image><span>#</span>Count</button>
+      <button data-menu="gallery-menu"><span>▦</span>Gallery</button>
+      <button id="download" data-needs-image><span>⤓</span>Download</button>
+      <button id="tool-info"><span>ⓘ</span>Info</button>
+    </div>
+  </nav>
+
+  <section id="gallery-list" class="gallery" hidden aria-label="Saved images">
+    <div class="gallery-head"><h2>Gallery</h2><button id="gallery-close" class="quiet">Close</button></div>
+    <div id="gallery-items" class="gallery-items"></div>
+  </section>
+
+  <dialog id="info">
+    <h2>✳ pixels</h2>
+    Modify pictures directly in your browser, on your phone. No need to upload anything to a server.
+
+    This app was mostly vibe-coded using Github Copilot and Claude Code extension in Visual Studio Code by Robert Haase <a href="https://github.com/haesleinhuepf" target="_blank" rel="noopener">haesleinhuepf</a>.
+    It is <a href="https://github.com/haesleinhuepf/pixels" target="_blank" rel="noopener">open source</a>.
+    <ul>
+      <li><b>Camera</b> takes a photo; <b>Switch camera</b> toggles between cameras; <b>Add scene</b> stitches several overlapping photos using your phone's motion sensors; <b>Upload image</b> opens a picture from your device.</li>
+      <li><b>Filters</b> preview live while you move the slider. <b>Apply</b> keeps the result.</li>
+      <li><b>Crop</b>: drag a rectangle on the image, rotate or flip it, then <b>Apply</b> to keep the result in the undo history.</li>
+      <li><b>Warp</b>: drag on the image to push pixels around.</li>
+      <li><b>Style</b> repaints the image in a neural art style.</li>
+      <li><b>Remove</b>: tap an object to select it with SAM, then remove it with AI inpainting. Remove more objects if you like, then <b>Apply</b> to keep the result in the undo history.</li>
+      <li><b>Count</b>: tap one example object; SAM then outlines and counts all similar objects in the image. <b>Apply</b> adds the result to the undo history.</li>
+      <li>🔄 resets to the original image, ↩️ / ↪️ undo and redo (Ctrl+Z / Ctrl+Y).</li>
+      <li>You can also drop an image file onto the page.</li>
+    </ul>
+    <p><b>Privacy:</b> everything runs in your browser. No images or data are sent to or saved on a server. The gallery lives in this browser's local storage (IndexedDB) and is lost if you clear browser data.
+      AI models and runtimes are downloaded once on first use and cached locally.</p>
+    <p><b>GUI size:</b></p>
+    <div class="gui-scale"><input id="gui-scale" type="range" min="50" max="200" step="5" value="100" aria-label="GUI size"><output id="gui-scale-value">100%</output>
+      <button id="gui-scale-reset" class="quiet">Reset</button></div>
+    <p><b>Storage used in this browser:</b></p>
+    <p class="storage-usage">Models: <span id="storage-models">…</span><br>Pictures: <span id="storage-pictures">…</span></p>
+    <div class="storage-actions">
+      <button id="delete-models" class="quiet">Delete models</button>
+      <button id="delete-pictures" class="quiet">Delete pictures</button>
+    </div>
+    <p><b>Libraries &amp; models used:</b></p>
+    <ul>
+      <li><a href="https://github.com/huggingface/transformers.js" target="_blank" rel="noopener">Transformers.js</a> 3.5 (Apache-2.0)</li>
+      <li><a href="https://onnxruntime.ai/" target="_blank" rel="noopener">ONNX Runtime Web</a> 1.22 (MIT)</li>
+      <li><a href="https://huggingface.co/onnx-community/sam2.1-hiera-tiny-ONNX" target="_blank" rel="noopener">SAM 2.1 Hiera tiny (Apache-2.0)</a> segmentation model</li>
+      <li><a href="https://huggingface.co/Carve/LaMa-ONNX" target="_blank" rel="noopener">LaMa</a> (big-lama) inpainting model (Apache-2.0)</li>
+      <li><a href="https://github.com/onnx/models/tree/main/validated/vision/style_transfer/fast_neural_style" target="_blank" rel="noopener">ONNX fast neural style</a> models (BSD-3-Clause)</li>
+      <li>Filters and warping: WebGPU with a plain JavaScript fallback</li>
+    </ul>
+    <form method="dialog"><button>OK</button></form>
+  </dialog>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>
