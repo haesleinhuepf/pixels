@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#17172a">
+  <title>Warp — your pocket image studio</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header>
+    <div><h1>✳ Warp</h1><p>Your pocket image studio</p></div>
+    <button id="undo" class="quiet" disabled>Undo</button>
+  </header>
+  <main>
+    <section class="workspace" aria-label="Image workspace">
+      <div id="empty" class="empty"><span>✦</span><h2>Make something wonderful</h2><p>Take a photo or upload an image to get started.</p></div>
+      <canvas id="canvas" aria-label="Editable image"></canvas>
+      <video id="video" playsinline autoplay muted hidden></video>
+    </section>
+    <p id="status" role="status" aria-live="polite">Your images stay on this device.</p>
+    <div id="controls" class="controls" hidden>
+      <label id="amount-label">Strength <input id="amount" type="range" min="1" max="100" value="50"></label>
+      <button id="apply">Apply</button>
+      <button id="cancel" class="quiet">Cancel</button>
+    </div>
+    <div id="camera-controls" class="controls" hidden>
+      <button id="capture">Take photo</button>
+      <button id="scene-start" class="quiet">Start scene</button>
+      <button id="scene-finish" class="quiet" hidden>Stitch scene</button>
+      <button id="camera-close" class="quiet">Close</button>
+    </div>
+    <nav aria-label="Editor tools">
+      <div class="toolbar">
+        <button data-menu="add"><span>＋</span>Add</button>
+        <button data-menu="filter" data-needs-image><span>◉</span>Filters</button>
+        <button data-menu="shape" data-needs-image><span>✧</span>Warp</button>
+        <button data-menu="gallery"><span>▦</span>Gallery</button>
+        <button data-menu="export" data-needs-image><span>↗</span>Save</button>
+      </div>
+      <div id="add" class="menu" hidden>
+        <button id="upload">Upload image</button><button id="camera">Camera</button>
+        <input id="file" type="file" accept="image/*" hidden>
+      </div>
+      <div id="filter" class="menu" hidden>
+        <button data-effect="mean">Mean</button><button data-effect="median">Median</button>
+        <button data-effect="gaussian">Gaussian</button><button data-effect="min">Minimum</button>
+        <button data-effect="max">Maximum</button><button data-effect="tophat">Top-hat</button>
+        <button data-effect="edgeblur">Blur edges</button>
+      </div>
+      <div id="shape" class="menu" hidden>
+        <button data-effect="fisheye">Fisheye</button><button id="warp">Drag to warp</button>
+      </div>
+      <div id="gallery" class="menu" hidden>
+        <button id="save-gallery">Save to gallery</button><button id="show-gallery">Open gallery</button>
+      </div>
+      <div id="export" class="menu" hidden><button id="download">Download PNG</button></div>
+    </nav>
+    <section id="gallery-list" class="gallery" hidden aria-label="Saved images"></section>
+  </main>
+  <footer>Made for your browser · No uploads, no account</footer>
+  <script type="module" src="app.js"></script>
+</body>
+</html>

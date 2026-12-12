@@ -1,0 +1,12 @@
+:root{font-family:system-ui,-apple-system,sans-serif;color:#f5f3ff;background:#11111e;color-scheme:dark}
+*{box-sizing:border-box}body{margin:0;min-height:100vh;background:radial-gradient(circle at 50% 0,#2a2446,#11111e 55%)}
+header,main,footer{max-width:1000px;margin:auto}header{display:flex;justify-content:space-between;align-items:center;padding:20px}
+h1{font-size:1.55rem;margin:0;color:#d4c2ff}header p{font-size:.8rem;margin:3px 0;color:#aba6c0}
+main{padding:0 16px}.workspace{height:min(58vh,600px);min-height:260px;display:flex;align-items:center;justify-content:center;overflow:hidden;border:1px solid #39334e;border-radius:22px;background:#1a1928}
+canvas,video{max-width:100%;max-height:100%;object-fit:contain;touch-action:none}canvas{display:none}.empty{text-align:center;color:#aba6c0;padding:24px}.empty span{font-size:3rem;color:#c5a6ff}.empty h2{color:#f5f3ff;font-size:1.15rem}.empty p{font-size:.9rem}
+#status{min-height:1.4em;font-size:.83rem;color:#c7c1d9;text-align:center}.toolbar{display:flex;justify-content:center;gap:8px}.toolbar button{min-width:0;flex:1;max-width:115px;background:#29263a}.toolbar span{display:block;font-size:1.5rem;color:#d7c1ff;margin-bottom:3px}
+button{font:inherit;color:#fff;background:#7956cd;border:0;border-radius:14px;padding:12px 16px;cursor:pointer}button:hover{filter:brightness(1.15)}button:focus-visible,input:focus-visible{outline:2px solid #f5c2ff;outline-offset:3px}button:disabled{opacity:.4;cursor:not-allowed}.quiet{background:#302c40}
+.menu,.controls{display:flex;flex-wrap:wrap;justify-content:center;gap:8px;margin:12px 0;animation:appear .2s ease-out}.menu button{background:#363047;font-size:.85rem;padding:10px 14px}.controls label{display:flex;align-items:center;gap:8px;font-size:.85rem}.controls input{accent-color:#b394ff}.gallery{display:grid;grid-template-columns:repeat(auto-fill,minmax(120px,1fr));gap:10px;margin:20px 0}.gallery article{background:#29263a;padding:8px;border-radius:12px}.gallery img{width:100%;height:100px;object-fit:cover;border-radius:8px}.gallery button{padding:7px;margin:4px 3px 0 0;font-size:.75rem}
+footer{text-align:center;color:#858096;font-size:.75rem;padding:30px 16px}[hidden]{display:none!important}@keyframes appear{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:translateY(0)}}
+@media(max-width:480px){header{padding:14px 16px}.workspace{height:52vh}.toolbar{gap:5px}.toolbar button{font-size:.72rem;padding:10px 4px}.controls input{width:110px}}
+@media(prefers-reduced-motion:reduce){*{animation:none!important}}
