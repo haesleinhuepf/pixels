@@ -11,6 +11,10 @@ To develop it locally, just serve this directory over localhost (for example, `p
 and open <http://localhost:8000>. A secure context (HTTPS or localhost) is
 required for the camera, and motion sensors also require browser permission.
 
+The version shown on the start screen is bumped automatically (minor version +1)
+by a git pre-commit hook. Enable it once per clone with
+`git config core.hooksPath hooks`.
+
 ## Use
 
 The image fills the whole window; tools sit in the bottom bar. **Camera** opens

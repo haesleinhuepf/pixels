@@ -17,6 +17,7 @@ canvas{display:none}
 .empty{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;color:#aba6c0;padding:24px;
   background:radial-gradient(circle at 50% 30%,#2a2446,#0b0b14 65%)}
 .empty span{font-size:3rem;color:#c5a6ff}.empty h2{color:#f5f3ff;font-size:1.15rem;margin:.4em 0}.empty p{font-size:.9rem;margin:0 0 18px}
+.empty .version{position:absolute;bottom:12px;left:0;right:0;margin:0;font-size:.75rem;opacity:.6}
 .empty-actions{display:flex;gap:10px;flex-wrap:wrap;justify-content:center}
 
 #status{position:absolute;top:calc(75px * var(--s));left:50%;transform:translateX(-50%);z-index:4;max-width:min(92vw,560px);margin:0;padding:8px 18px;

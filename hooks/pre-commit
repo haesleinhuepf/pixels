@@ -1,0 +1,15 @@
+#!/bin/sh
+# Bumps the minor version shown on the start screen (index.html) with every commit.
+# Enable once per clone with: git config core.hooksPath hooks
+f=index.html
+bump='s/(id="version">)(\d+)\.(\d+)\.(\d+)/$1.$2.".".($3+1).".0"/e'
+
+# Bump the staged copy without staging any other unstaged edits to the file.
+mode=$(git ls-files -s -- "$f" | cut -d' ' -f1)
+[ -n "$mode" ] || exit 0
+blob=$(git show ":$f" | perl -pe "$bump" | git hash-object -w --stdin) || exit 1
+git update-index --cacheinfo "$mode,$blob,$f" || exit 1
+
+# Keep the working copy in step.
+perl -pi -e "$bump" "$f"
+grep -o 'id="version">[0-9.]*' "$f" | sed 's/.*>/pixels version: /'
