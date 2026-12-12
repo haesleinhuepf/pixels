@@ -113,9 +113,12 @@
             <output id="count-similarity-value">80%</output>
           </label>
           <button id="count" disabled>Count similar objects</button>
+          <span id="count-total" aria-live="polite">Objects: —</span>
+          <button id="count-add" aria-pressed="false" disabled>Add object</button>
+          <button id="count-remove" aria-pressed="false" disabled>Remove object</button>
           <button id="count-apply" class="shutter" disabled>Apply</button>
         </div>
-        <p class="ai-note">Tap one example object, then count. Lower similarity finds more objects; higher is stricter. Apply keeps the result.</p>
+        <p class="ai-note">Tap one example object, then count. Use Add or Remove object and tap the image to correct the result. Changing similarity recounts and replaces corrections. Apply keeps the result.</p>
       </div>
 
       <div id="gallery-menu" class="menu" hidden>
@@ -157,7 +160,7 @@
       <li><b>Warp</b>: drag on the image to push pixels around.</li>
       <li><b>Style</b> repaints the image in a neural art style.</li>
       <li><b>Remove</b>: tap an object to select it with SAM, then remove it with AI inpainting. Remove more objects if you like, then <b>Apply</b> to keep the result in the undo history.</li>
-      <li><b>Count</b>: tap one example object; SAM then outlines and counts all similar objects in the image. <b>Apply</b> adds the result to the undo history.</li>
+      <li><b>Count</b>: tap one example object; SAM then outlines and counts similar objects. Use Add or Remove object to correct the count before <b>Apply</b> adds it to the undo history.</li>
       <li>🔄 resets to the original image, ↩️ / ↪️ undo and redo (Ctrl+Z / Ctrl+Y).</li>
       <li>You can also drop an image file onto the page.</li>
     </ul>

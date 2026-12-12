@@ -41,8 +41,9 @@ Three AI tools are available:
 - **Count** uses the same SAM 2.1 model. Tap one example object; its SAM image
   features are compared with the rest of the image, each similar location is
   segmented, and masks that match the example in size and appearance are
-  outlined and numbered. The annotated image is added to the undo history;
-  changing the similarity slider re-counts and replaces that step.
+  outlined and numbered. Use **Add object** or **Remove object** and tap the
+  image to correct the count before applying it to the undo history. Changing
+  the similarity slider re-counts and replaces any manual corrections.
 
 Each model is downloaded on first use and cached in your browser.
 Object removal inpaints a region around the selection at 512 × 512 and blends
