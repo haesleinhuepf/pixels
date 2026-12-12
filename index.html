@@ -16,6 +16,7 @@
     <section class="workspace" aria-label="Image workspace">
       <div id="empty" class="empty"><span>✦</span><h2>Make something wonderful</h2><p>Take a photo or upload an image to get started.</p></div>
       <canvas id="canvas" aria-label="Editable image"></canvas>
+      <canvas id="mask-overlay" aria-hidden="true"></canvas>
       <video id="video" playsinline autoplay muted hidden></video>
     </section>
     <p id="status" role="status" aria-live="polite">Your images stay on this device.</p>
@@ -35,6 +36,7 @@
         <button data-menu="add"><span>＋</span>Add</button>
         <button data-menu="filter" data-needs-image><span>◉</span>Filters</button>
         <button data-menu="shape" data-needs-image><span>✧</span>Warp</button>
+        <button data-menu="ai" data-needs-image><span>✺</span>AI</button>
         <button data-menu="gallery"><span>▦</span>Gallery</button>
         <button data-menu="export" data-needs-image><span>↗</span>Save</button>
       </div>
@@ -50,6 +52,22 @@
       </div>
       <div id="shape" class="menu" hidden>
         <button data-effect="fisheye">Fisheye</button><button id="warp">Drag to warp</button>
+      </div>
+      <div id="ai" class="menu" hidden>
+        <button id="sam-load">Load SAM · ~20 MB</button>
+        <button id="sam-positive" disabled>Add object point</button>
+        <button id="sam-negative" disabled>Exclude point</button>
+        <button id="sam-clear" disabled>Clear selection</button>
+        <button id="inpaint" disabled>Remove selected object · ~27 MB</button>
+        <label class="ai-style">Style
+          <select id="style-choice" aria-label="Neural style">
+            <option value="candy">Candy</option><option value="mosaic">Mosaic</option>
+            <option value="udnie">Udnie</option><option value="rain">Rain Princess</option>
+            <option value="pointilism">Pointillism</option>
+          </select>
+        </label>
+        <button id="stylize">Apply style · ~7 MB</button>
+        <p class="ai-note">Models download only when chosen and stay in this browser. Images are processed locally.</p>
       </div>
       <div id="gallery" class="menu" hidden>
         <button id="save-gallery">Save to gallery</button><button id="show-gallery">Open gallery</button>

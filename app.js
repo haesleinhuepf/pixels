@@ -1,10 +1,13 @@
-import { processImage, warpImage } from './processing.js';
+import { processImageGPU, warpImageGPU } from './gpu.js';
+import { inpaintImage, modelSize, prepareSegmenter, resetSegmenter, segmentImage, stylizeImage } from './ai.js';
 
 const $ = id => document.getElementById(id);
 const canvas = $('canvas'), ctx = canvas.getContext('2d', { willReadFrequently: true });
+const maskCanvas = $('mask-overlay'), maskCtx = maskCanvas.getContext('2d');
 const status = message => { $('status').textContent = message; };
 let hasImage = false, previous = null, stream = null, selectedEffect = null, warpMode = false;
-let orientation = null, scene = null, dragStart = null;
+let orientation = null, scene = null, dragStart = null, aiMode = null, aiPoints = [], selectedMask = null;
+let segmentRequest = 0;
 const MAX_SIDE = 1600;
 
 function setImage(source, width, height) {
@@ -13,11 +16,47 @@ function setImage(source, width, height) {
   canvas.height = Math.max(1, Math.round(height * scale));
   ctx.drawImage(source, 0, 0, canvas.width, canvas.height);
   hasImage = true;
+  clearSelection();
+  resetSegmenter();
   $('empty').hidden = true;
   canvas.style.display = 'block';
   document.querySelectorAll('[data-needs-image]').forEach(button => { button.disabled = false; });
   previous = null;
   $('undo').disabled = true;
+}
+
+function clearSelection() {
+  segmentRequest++;
+  selectedMask = null; aiPoints = [];
+  maskCanvas.width = canvas.width; maskCanvas.height = canvas.height;
+  maskCtx.clearRect(0, 0, maskCanvas.width, maskCanvas.height);
+  maskCanvas.style.display = 'none';
+  $('sam-positive').disabled = true; $('sam-negative').disabled = true;
+  $('sam-clear').disabled = true; $('inpaint').disabled = true;
+}
+
+function showMask(mask) {
+  maskCanvas.width = mask.width; maskCanvas.height = mask.height;
+  const image = maskCtx.createImageData(mask.width, mask.height);
+  for (let i = 0; i < mask.data.length; i++) if (mask.data[i]) {
+    image.data[i * 4] = 170; image.data[i * 4 + 1] = 130;
+    image.data[i * 4 + 2] = 255; image.data[i * 4 + 3] = 115;
+  }
+  maskCtx.putImageData(image, 0, 0);
+  maskCanvas.style.display = 'block';
+  selectedMask = mask.data;
+  $('sam-clear').disabled = false; $('inpaint').disabled = false;
+}
+
+async function updateSegmentation() {
+  const request = ++segmentRequest;
+  try {
+    status('Running SAM segmentation locally…');
+    const mask = await segmentImage(canvas, aiPoints);
+    if (request !== segmentRequest) return;
+    showMask(mask);
+    status(`Object selected (score ${Number(mask.score).toFixed(2)}). Add more positive or negative points to refine it.`);
+  } catch (error) { status(error.message || 'Segmentation failed.'); }
 }
 
 function remember() {
@@ -36,7 +75,7 @@ function stopCamera() {
 }
 
 function resetTools() {
-  warpMode = false; dragStart = null; selectedEffect = null;
+  warpMode = false; dragStart = null; selectedEffect = null; aiMode = null;
   $('controls').hidden = true;
   canvas.style.cursor = '';
 }
@@ -47,6 +86,7 @@ document.querySelectorAll('[data-menu]').forEach(button => button.addEventListen
   document.querySelectorAll('.menu').forEach(menu => { menu.hidden = true; });
   target.hidden = !wasHidden;
   $('gallery-list').hidden = true;
+  aiMode = null;
 }));
 
 $('upload').onclick = () => $('file').click();
@@ -141,8 +181,11 @@ document.querySelectorAll('[data-effect]').forEach(button => button.onclick = ()
 $('apply').onclick = () => {
   if (!selectedEffect || !hasImage) return;
   remember();
-  ctx.putImageData(processImage(previous, selectedEffect, Number($('amount').value) / 100), 0, 0);
-  resetTools(); status('Effect applied.');
+  status('Processing image…');
+  processImageGPU(previous, selectedEffect, Number($('amount').value) / 100).then(result => {
+    ctx.putImageData(result, 0, 0);
+    clearSelection(); resetSegmenter(); resetTools(); status('Effect applied.');
+  }).catch(() => status('Image processing failed.'));
 };
 $('cancel').onclick = () => { resetTools(); status('Edit cancelled.'); };
 $('undo').onclick = () => {
@@ -160,6 +203,12 @@ function point(event) {
   return { x: (event.clientX - rect.left) * canvas.width / rect.width, y: (event.clientY - rect.top) * canvas.height / rect.height };
 }
 canvas.addEventListener('pointerdown', event => {
+  if (aiMode !== null) {
+    const p = point(event);
+    aiPoints.push({ ...p, label: aiMode });
+    updateSegmentation();
+    return;
+  }
   if (!warpMode) return;
   dragStart = point(event); canvas.setPointerCapture(event.pointerId);
 });
@@ -168,11 +217,56 @@ canvas.addEventListener('pointerup', event => {
   const end = point(event);
   if (Math.hypot(end.x - dragStart.x, end.y - dragStart.y) > 1) {
     remember();
-    ctx.putImageData(warpImage(previous, dragStart, end, Math.max(canvas.width, canvas.height) * .2), 0, 0);
+    warpImageGPU(previous, dragStart, end, Math.max(canvas.width, canvas.height) * .2).then(result => {
+      ctx.putImageData(result, 0, 0);
+      clearSelection(); resetSegmenter();
+      status('Warp applied.');
+    }).catch(() => status('Image warping failed.'));
   }
   dragStart = null;
 });
 canvas.addEventListener('pointercancel', () => { dragStart = null; });
+
+$('sam-load').onclick = async () => {
+  if (!confirm('Load the SlimSAM segmentation model (~20 MB) from Hugging Face? It runs on this device and is cached by your browser.')) return;
+  resetTools(); clearSelection();
+  try {
+    await prepareSegmenter(canvas, status);
+    $('sam-positive').disabled = false; $('sam-negative').disabled = false;
+    aiMode = 1;
+    status('SAM ready. Tap the object to select it; tap Exclude point and tap background to refine.');
+  } catch (error) { status(error.message || 'Could not load the SAM model.'); }
+};
+$('sam-positive').onclick = () => {
+  aiMode = 1; status('Tap the object to add a positive point.');
+};
+$('sam-negative').onclick = () => {
+  aiMode = 0; status('Tap the background to add an exclusion point.');
+};
+$('sam-clear').onclick = () => {
+  segmentRequest++; clearSelection(); aiMode = 1;
+  status('Selection cleared. Tap Add object point and start again.');
+};
+$('inpaint').onclick = async () => {
+  if (!selectedMask) return status('Select an object with SAM first.');
+  if (!confirm(`Download or use the MI-GAN inpainting model (~${modelSize('migan')} MB)? The image is processed locally.`)) return;
+  try {
+    remember();
+    const result = await inpaintImage(previous, selectedMask, status);
+    ctx.putImageData(result, 0, 0);
+    clearSelection(); resetSegmenter(); resetTools(); status('Selected object removed with local AI inpainting.');
+  } catch (error) { previous = null; $('undo').disabled = true; status(error.message || 'Inpainting failed.'); }
+};
+$('stylize').onclick = async () => {
+  const style = $('style-choice').value;
+  if (!confirm(`Download or use the ${$('style-choice').selectedOptions[0].textContent} style model (~${modelSize(style)} MB)? The image is processed locally at reduced resolution.`)) return;
+  try {
+    remember();
+    const result = await stylizeImage(canvas, style, status);
+    ctx.putImageData(result, 0, 0);
+    clearSelection(); resetSegmenter(); resetTools(); status('Neural style applied.');
+  } catch (error) { previous = null; $('undo').disabled = true; status(error.message || 'Style transfer failed.'); }
+};
 
 function database() {
   return new Promise((resolve, reject) => {
