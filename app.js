@@ -27,6 +27,7 @@ let selectedEffect = null, previewJob = null, previewDirty = false, previewToken
 let warpMode = false, dragStart = null, warpQueue = Promise.resolve();
 let aiMode = null, aiPoints = [], selectedMask = null, segmentRequest = 0;
 let samReady = false, samLoading = false, counting = false, countResult = null, countRequest = 0;
+let countEditMode = null;
 let countBase = null, countState = null; // image before counting, and the annotated history state
 let removing = false;
 // A result of Remove or Count that is shown but not yet in the undo history (until Apply):
@@ -494,6 +495,13 @@ const insideImage = p => p.x >= 0 && p.y >= 0 && p.x < canvas.width && p.y < can
 
 canvas.addEventListener('pointerdown', event => {
   if (cropMode) { cropPointerDown(event); return; }
+  if (countEditMode) {
+    if (!counting && countResult && pending?.kind === 'count') {
+      const p = point(event);
+      if (insideImage(p)) editCount(p);
+    }
+    return;
+  }
   if (aiMode !== null) {
     if (counting || removing || !samReady) return;
     const p = point(event);
@@ -665,20 +673,27 @@ function updateSamButtons() {
   samButtons('load').forEach(button => { button.hidden = samReady; button.disabled = samLoading; });
   ['positive', 'negative'].forEach(kind => samButtons(kind).forEach(button => {
     button.disabled = !samReady || counting || removing;
-    button.classList.toggle('selected', samReady && aiMode === (kind === 'positive' ? 1 : 0));
+    button.classList.toggle('selected', samReady && !countEditMode && aiMode === (kind === 'positive' ? 1 : 0));
   }));
   samButtons('clear').forEach(button => { button.disabled = (!selectedMask && !countResult) || counting || removing; });
   $('inpaint').disabled = !selectedMask || counting || removing;
   $('count').disabled = !selectedMask || counting;
+  $('count-total').textContent = `Objects: ${countResult ? countResult.objects.length : '—'}`;
+  ['add', 'remove'].forEach(mode => {
+    const button = $(`count-${mode}`);
+    button.disabled = !countResult || pending?.kind !== 'count' || counting;
+    button.classList.toggle('selected', countEditMode === mode);
+    button.setAttribute('aria-pressed', String(countEditMode === mode));
+  });
   updateApplyButtons();
 }
 
-function setAiMode(mode) { aiMode = mode; updateSamButtons(); }
+function setAiMode(mode) { aiMode = mode; countEditMode = null; updateSamButtons(); }
 
 function clearSelection() {
   if (counting && hasImage) draw(pending?.image || currentState());
   segmentRequest++; countRequest++; counting = false;
-  selectedMask = null; aiPoints = []; countResult = null;
+  selectedMask = null; aiPoints = []; countResult = null; countEditMode = null;
   maskCanvas.width = canvas.width; maskCanvas.height = canvas.height;
   maskCtx.clearRect(0, 0, maskCanvas.width, maskCanvas.height);
   maskCanvas.style.display = 'none';
@@ -766,6 +781,49 @@ function showCount(base, result) {
   maskCanvas.style.display = 'none';
   countResult = result;
   updateHistoryButtons(); updateSamButtons();
+}
+
+async function editCount(p) {
+  const result = countResult, base = pending.base;
+  const index = Math.floor(p.y) * result.width + Math.floor(p.x), label = result.labels[index];
+  if (countEditMode === 'remove') {
+    if (!label) return status('Tap a counted object to remove it.');
+    result.objects.splice(label - 1, 1);
+    for (let i = 0; i < result.labels.length; i++) {
+      if (result.labels[i] === label) result.labels[i] = 0;
+      else if (result.labels[i] > label) result.labels[i]--;
+    }
+    result.count = result.objects.length;
+    showCount(base, result);
+    return;
+  }
+  if (label) return status('That object is already counted. Tap a missing object.');
+  const request = ++countRequest;
+  counting = true; updateSamButtons();
+  try {
+    status('Adding object with SAM…');
+    const mask = await segmentImage(canvas, [{ ...p, label: 1 }]);
+    if (request !== countRequest) return;
+    let area = 0, overlap = 0, sx = 0, sy = 0;
+    for (let i = 0; i < mask.data.length; i++) if (mask.data[i]) {
+      if (result.labels[i]) overlap++;
+      else { area++; sx += i % result.width; sy += Math.floor(i / result.width); }
+    }
+    if (!mask.data[index] || !area || overlap >= area) {
+      status('Could not isolate a new object. Try another point.');
+      return;
+    }
+    const newLabel = result.objects.length + 1;
+    for (let i = 0; i < mask.data.length; i++) if (mask.data[i] && !result.labels[i]) result.labels[i] = newLabel;
+    result.objects.push({ x: sx / area, y: sy / area, area });
+    result.count = result.objects.length;
+    showCount(base, result);
+    status('Object added. Tap another object or Apply.');
+  } catch (error) {
+    if (request === countRequest) status(error.message || 'Could not add object.');
+  } finally {
+    if (request === countRequest) { counting = false; updateSamButtons(); }
+  }
 }
 
 async function updateSegmentation() {
@@ -870,6 +928,12 @@ async function runCount() {
   finally { if (request === countRequest) { counting = false; updateSamButtons(); } }
 }
 $('count').onclick = runCount;
+['add', 'remove'].forEach(mode => $(`count-${mode}`).onclick = () => {
+  segmentRequest++;
+  countEditMode = countEditMode === mode ? null : mode;
+  updateSamButtons();
+  status(countEditMode ? `Tap an object to ${mode} it ${mode === 'add' ? 'to' : 'from'} the count.` : 'Manual editing off.');
+});
 $('count-apply').onclick = () => {
   if (pending?.kind !== 'count' || counting) return;
   const { image, base } = pending;
