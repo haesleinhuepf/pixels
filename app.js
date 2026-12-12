@@ -75,6 +75,7 @@ function dropPending() {
 function discardPending() {
   const had = dropPending();
   if (!had) return false;
+  if (had.kind === 'count' && counting) clearSelection();
   if (hasImage) draw(currentState());
   if (had.kind === 'remove') imageChanged();
   else { countResult = null; updateSamButtons(); }
@@ -675,6 +676,7 @@ function updateSamButtons() {
 function setAiMode(mode) { aiMode = mode; updateSamButtons(); }
 
 function clearSelection() {
+  if (counting && hasImage) draw(pending?.image || currentState());
   segmentRequest++; countRequest++; counting = false;
   selectedMask = null; aiPoints = []; countResult = null;
   maskCanvas.width = canvas.width; maskCanvas.height = canvas.height;
@@ -844,15 +846,27 @@ async function runCount() {
   // Count on the clean image, not on the outlines of an earlier count.
   const base = pending?.kind === 'count' ? pending.base
     : countState && currentState() === countState ? countBase : currentState();
+  const maskDisplay = maskCanvas.style.display;
   counting = true; updateSamButtons();
   try {
-    const result = await countSimilarObjects(canvas, reference, countSimilarity(), status, () => request !== countRequest);
+    const result = await countSimilarObjects(canvas, reference, countSimilarity(), status, () => request !== countRequest, async partial => {
+      if (request !== countRequest) return;
+      draw(renderCount(base, partial));
+      maskCanvas.style.display = 'none';
+      await new Promise(resolve => setTimeout(resolve, 0));
+    });
     if (!result || request !== countRequest) return;
     counting = false;
     showCount(base, result);
     selectedMask = reference.data; updateSamButtons(); // keep the example so the count can be re-run
     status(`Found ${result.count} object${result.count === 1 ? '' : 's'} similar to the example. Tap Apply to keep the result.`);
-  } catch (error) { if (request === countRequest) status(error.message || 'Counting failed.'); }
+  } catch (error) {
+    if (request === countRequest) {
+      draw(pending?.image || currentState());
+      maskCanvas.style.display = maskDisplay;
+      status(error.message || 'Counting failed.');
+    }
+  }
   finally { if (request === countRequest) { counting = false; updateSamButtons(); } }
 }
 $('count').onclick = runCount;
