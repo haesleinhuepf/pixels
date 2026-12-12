@@ -423,9 +423,48 @@ function inpaintRegion(mask, width, height) {
   return { x: clampStart((x0 + x1 + 1) / 2, w, width), y: clampStart((y0 + y1 + 1) / 2, h, height), w, h };
 }
 
+// Removes the masked object on a half-resolution copy (every 2nd pixel in x and y), then re-assembles the
+// full-resolution picture: pixels to be removed come from the upscaled result, all others from the original.
 export async function inpaintImage(imageData, mask, onProgress = () => {}) {
   const { width, height, data } = imageData, count = width * height;
   if (!mask || mask.length !== count || !mask.some(value => value)) throw new Error('Segment an object before removing it.');
+  const lowWidth = Math.ceil(width / 2), lowHeight = Math.ceil(height / 2);
+  const lowImage = new ImageData(lowWidth, lowHeight), lowMask = new Uint8Array(lowWidth * lowHeight);
+  for (let y = 0; y < lowHeight; y++) for (let x = 0; x < lowWidth; x++) {
+    const j = y * lowWidth + x, i = (2 * y * width + 2 * x) * 4;
+    lowImage.data[j * 4] = data[i]; lowImage.data[j * 4 + 1] = data[i + 1];
+    lowImage.data[j * 4 + 2] = data[i + 2]; lowImage.data[j * 4 + 3] = 255;
+    // A low-res pixel is masked if any full-res pixel of its 2×2 block is, so thin object parts are not lost.
+    for (let dy = 0; dy < 2 && !lowMask[j]; dy++) for (let dx = 0; dx < 2; dx++) {
+      const fx = 2 * x + dx, fy = 2 * y + dy;
+      if (fx < width && fy < height && mask[fy * width + fx]) { lowMask[j] = 1; break; }
+    }
+  }
+  const { image: lowResult, hole: lowHole } = await inpaintFullResolution(lowImage, lowMask, onProgress);
+
+  // Upscale the low-res result smoothly to full size.
+  const lowCanvas = document.createElement('canvas');
+  lowCanvas.width = lowWidth; lowCanvas.height = lowHeight;
+  lowCanvas.getContext('2d').putImageData(lowResult, 0, 0);
+  const upCanvas = document.createElement('canvas');
+  upCanvas.width = lowWidth * 2; upCanvas.height = lowHeight * 2;
+  const upContext = upCanvas.getContext('2d', { willReadFrequently: true });
+  upContext.imageSmoothingQuality = 'high';
+  upContext.drawImage(lowCanvas, 0, 0, upCanvas.width, upCanvas.height);
+  const up = upContext.getImageData(0, 0, width, height).data;
+
+  const pixels = new Uint8ClampedArray(data);
+  for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
+    if (!lowHole[(y >> 1) * lowWidth + (x >> 1)]) continue;
+    const i = (y * width + x) * 4;
+    pixels[i] = up[i]; pixels[i + 1] = up[i + 1]; pixels[i + 2] = up[i + 2];
+  }
+  return new ImageData(pixels, width, height);
+}
+
+// Inpaints at the given resolution; returns the result and the (dilated) hole that was replaced.
+async function inpaintFullResolution(imageData, mask, onProgress) {
+  const { width, height, data } = imageData, count = width * height;
   onProgress('Preparing the local inpainting runtime…');
   const download = progress => onProgress(`Downloading LaMa inpainting model: ${Math.round(progress * 100)}%`);
   const { ort, session } = await sessionFor('lama', download);
@@ -487,7 +526,7 @@ export async function inpaintImage(imageData, mask, onProgress = () => {}) {
     const p = (y * region.w + x) * 4;
     pixels[i * 4] = patch[p]; pixels[i * 4 + 1] = patch[p + 1]; pixels[i * 4 + 2] = patch[p + 2];
   }
-  return new ImageData(pixels, width, height);
+  return { image: new ImageData(pixels, width, height), hole };
 }
 
 export async function stylizeImage(canvas, style, onProgress = () => {}) {
