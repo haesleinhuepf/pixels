@@ -658,11 +658,27 @@ function renderCount(base, result) {
   const outCtx = out.getContext('2d', { willReadFrequently: true });
   outCtx.putImageData(base, 0, 0);
   outCtx.drawImage(overlay, 0, 0);
-  const fontSize = Math.max(12, Math.round(Math.max(width, height) / 70));
-  outCtx.font = `bold ${fontSize}px system-ui, sans-serif`;
+  // Bounding box of every object, so its number can be drawn at half the object's size.
+  const minX = new Float64Array(objects.length + 1).fill(Infinity), minY = new Float64Array(objects.length + 1).fill(Infinity);
+  const maxX = new Float64Array(objects.length + 1).fill(-Infinity), maxY = new Float64Array(objects.length + 1).fill(-Infinity);
+  for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
+    const label = labels[y * width + x];
+    if (!label) continue;
+    if (x < minX[label]) minX[label] = x;
+    if (x > maxX[label]) maxX[label] = x;
+    if (y < minY[label]) minY[label] = y;
+    if (y > maxY[label]) maxY[label] = y;
+  }
   outCtx.textAlign = 'center'; outCtx.textBaseline = 'middle';
-  outCtx.lineWidth = Math.max(2, fontSize / 5); outCtx.strokeStyle = '#0b0b14'; outCtx.fillStyle = '#fff';
+  outCtx.strokeStyle = '#0b0b14'; outCtx.fillStyle = '#fff';
   objects.forEach((object, index) => {
+    const label = index + 1;
+    const size = maxX[label] >= minX[label]
+      ? Math.min(maxX[label] - minX[label] + 1, maxY[label] - minY[label] + 1)
+      : Math.sqrt(object.area || 1);
+    const fontSize = Math.max(15, Math.round(size / 2));
+    outCtx.font = `bold ${fontSize}px system-ui, sans-serif`;
+    outCtx.lineWidth = Math.max(1, fontSize / 5);
     outCtx.strokeText(String(index + 1), object.x, object.y);
     outCtx.fillText(String(index + 1), object.x, object.y);
   });
