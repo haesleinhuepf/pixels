@@ -33,6 +33,7 @@ const ORT_WASM = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/';
 const TRANSFORMERS_DIST = 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.8.1/dist/';
 const RUNTIME_CACHE = 'warp-runtime-v1';
 let samModel, samProcessor, samImage, samEmbeddings, samTypes;
+let samDevice; // 'webgpu' or 'wasm': where samModel runs
 let ortPromise, activeSession, activeSessionId, activeProvider;
 
 let cachePruned = false;
@@ -197,6 +198,31 @@ export function useSegmenter(key) {
   return true;
 }
 
+// Whether WebGPU can run the SAM encoder: some (mobile) implementations cannot create
+// the 12 MB buffer for its 1×3×1024×1024 float32 input. Probed before any download, so
+// such devices fetch only the quantized WebAssembly model.
+const SAM_INPUT_BYTES = 3 * 1024 * 1024 * 4;
+let samWebGpuPromise;
+function samWebGpuUsable() {
+  samWebGpuPromise ??= (async () => {
+    let device;
+    try {
+      const adapter = await navigator.gpu?.requestAdapter();
+      device = await adapter?.requestDevice();
+      if (!device || device.limits.maxBufferSize < SAM_INPUT_BYTES) return false;
+      device.pushErrorScope('validation');
+      device.pushErrorScope('out-of-memory');
+      const buffer = device.createBuffer({
+        size: SAM_INPUT_BYTES, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC, mappedAtCreation: true });
+      const errors = [await device.popErrorScope(), await device.popErrorScope()];
+      buffer.destroy();
+      return errors.every(error => !error);
+    } catch { return false; }
+    finally { device?.destroy(); }
+  })();
+  return samWebGpuPromise;
+}
+
 export async function prepareSegmenter(canvas, onProgress = () => {}, key = null) {
   if (useSegmenter(key) && samImage.width === canvas.width && samImage.height === canvas.height) {
     onProgress('SAM ready. Add a positive or negative point on the image.');
@@ -211,11 +237,20 @@ export async function prepareSegmenter(canvas, onProgress = () => {}, key = null
     samTypes = loaded;
   }
   const transformers = samTypes;
+  const loadWasmModel = async () => {
+    samModel = await transformers.Sam2Model.from_pretrained(SAM_MODEL_ID, { dtype: 'q8', device: 'wasm' });
+    samDevice = 'wasm';
+  };
   if (!samModel) {
-    try {
-      samModel = await transformers.Sam2Model.from_pretrained(SAM_MODEL_ID, { dtype: 'fp16', device: 'webgpu' });
-    } catch {
-      samModel = await transformers.Sam2Model.from_pretrained(SAM_MODEL_ID, { dtype: 'fp32', device: 'wasm' });
+    if (await samWebGpuUsable()) {
+      try {
+        samModel = await transformers.Sam2Model.from_pretrained(SAM_MODEL_ID, { dtype: 'fp16', device: 'webgpu' });
+        samDevice = 'webgpu';
+      } catch {
+        await loadWasmModel();
+      }
+    } else {
+      await loadWasmModel();
     }
     samProcessor = await transformers.AutoProcessor.from_pretrained(SAM_MODEL_ID);
   }
@@ -225,7 +260,19 @@ export async function prepareSegmenter(canvas, onProgress = () => {}, key = null
   try { samImage = await transformers.RawImage.fromURL(url); }
   finally { URL.revokeObjectURL(url); }
   const processed = await samProcessor(samImage);
-  samEmbeddings = await samModel.get_image_embeddings(processed);
+  try {
+    samEmbeddings = await samModel.get_image_embeddings(processed);
+  } catch (error) {
+    // Some (mobile) WebGPU implementations load the model but cannot allocate the
+    // encoder's 12 MB input buffer; run SAM on WebAssembly instead.
+    if (samDevice !== 'webgpu') throw error;
+    console.warn('SAM on WebGPU failed, falling back to WebAssembly:', error);
+    onProgress('WebGPU could not run SAM on this device; loading the quantized WebAssembly version (~60 MB)…');
+    try { await samModel.dispose?.(); } catch {}
+    embeddingCache.length = 0;
+    await loadWasmModel();
+    samEmbeddings = await samModel.get_image_embeddings(processed);
+  }
   samImage = { processed, width: canvas.width, height: canvas.height };
   if (key) {
     embeddingCache.unshift({ key, image: samImage, embeddings: samEmbeddings });
