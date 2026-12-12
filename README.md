@@ -1,4 +1,4 @@
-# pixels
+# ⬛▪️◾ pixels
 
 A browser-only, mobile-friendly image editor. Images are processed on your device;
 there is no application server or account.
