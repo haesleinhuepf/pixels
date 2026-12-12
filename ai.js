@@ -391,7 +391,7 @@ const dot = (a, features, offset) => {
  * size and appearance match the example. `similarity` (0–1) sets how strict the match is.
  * Returns a label image (0 = background, 1…count) and the objects' centres.
  */
-export async function countSimilarObjects(canvas, reference, similarity = .8, onProgress = () => {}, cancelled = () => false) {
+export async function countSimilarObjects(canvas, reference, similarity = .8, onProgress = () => {}, cancelled = () => false, onResult = () => {}) {
   assertSegmenter(canvas);
   const { width: imageWidth, height: imageHeight } = canvas, length = imageWidth * imageHeight;
   if (!reference || reference.data.length !== length) throw new Error('Select an example object first.');
@@ -445,6 +445,9 @@ export async function countSimilarObjects(canvas, reference, similarity = .8, on
     objects.push({ x: sx / area, y: sy / area, area });
   };
   accept(reference.data);
+  const result = () => ({ labels, width: imageWidth, height: imageHeight, objects, count: objects.length });
+  if (cancelled()) return null;
+  await onResult(result());
 
   const logRatio = area => Math.abs(Math.log(area / referenceArea));
   for (let n = 0; n < candidates.length; n++) {
@@ -453,6 +456,7 @@ export async function countSimilarObjects(canvas, reference, similarity = .8, on
     if (labels[Math.floor(candidate.y) * imageWidth + Math.floor(candidate.x)]) continue;
     onProgress(`Looking for similar objects: ${n + 1} of ${candidates.length} locations, ${objects.length} found…`);
     const masks = await predictMasks(canvas, [{ ...candidate, label: 1 }]);
+    if (cancelled()) return null;
     // Of SAM's mask proposals, prefer the one closest in size to the example.
     let best = null;
     for (let k = 0; k < masks.count; k++) {
@@ -468,8 +472,9 @@ export async function countSimilarObjects(canvas, reference, similarity = .8, on
     const feature = maskFeature(grid, best.data, imageWidth, imageHeight);
     if (feature && dot(prototype, feature, 0) < threshold) continue;
     accept(best.data);
+    await onResult(result());
   }
-  return { labels, width: imageWidth, height: imageHeight, objects, count: objects.length };
+  return cancelled() ? null : result();
 }
 
 export function resetSegmenter() {
