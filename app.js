@@ -28,6 +28,10 @@ let warpMode = false, dragStart = null, warpQueue = Promise.resolve();
 let aiMode = null, aiPoints = [], selectedMask = null, segmentRequest = 0;
 let samReady = false, samLoading = false, counting = false, countResult = null, countRequest = 0;
 let countBase = null, countState = null; // image before counting, and the annotated history state
+let removing = false;
+// A result of Remove or Count that is shown but not yet in the undo history (until Apply):
+// { kind: 'remove' | 'count', image, base } – base is the clean image a count was drawn on.
+let pending = null, pendingRequest = 0;
 let cropMode = false, cropImage = null, cropRect = null, cropDrag = null; // rotated/flipped preview and selection
 const SAM_MENUS = new Set(['remove-menu', 'count-menu']);
 
@@ -55,8 +59,27 @@ function draw(image) {
 
 // The image SAM embeddings belong to: a count annotation shares those of the image under it.
 function segmentKey() {
+  if (pending) return pending.kind === 'remove' ? pending.image : pending.base;
   const state = currentState();
   return countState && state === countState ? countBase : state;
+}
+
+// Forget the pending result without redrawing; running removals check pendingRequest.
+function dropPending() {
+  const had = pending;
+  pending = null; pendingRequest++;
+  return had;
+}
+
+// Throw the pending result away and show the current history state again.
+function discardPending() {
+  const had = dropPending();
+  if (!had) return false;
+  if (hasImage) draw(currentState());
+  if (had.kind === 'remove') imageChanged();
+  else { countResult = null; updateSamButtons(); }
+  updateHistoryButtons();
+  return true;
 }
 
 function imageChanged() {
@@ -66,14 +89,21 @@ function imageChanged() {
 }
 
 function updateHistoryButtons() {
-  $('undo').disabled = historyIndex <= 0;
+  $('undo').disabled = historyIndex <= 0 && !pending;
   $('redo').disabled = historyIndex >= history.length - 1;
-  $('reset').disabled = !hasImage || currentState() === original;
+  $('reset').disabled = !hasImage || (currentState() === original && !pending);
+  updateApplyButtons();
+}
+
+function updateApplyButtons() {
+  $('remove-apply').disabled = pending?.kind !== 'remove' || removing;
+  $('count-apply').disabled = pending?.kind !== 'count' || counting;
 }
 
 // keepSegmenter: the change only annotates the image (count outlines), so the SAM
 // embeddings of the image underneath stay valid.
 function pushState(image, keepSegmenter = false) {
+  dropPending();
   history = history.slice(0, historyIndex + 1);
   history.push(image);
   if (history.length > MAX_HISTORY) history.shift();
@@ -85,6 +115,7 @@ function pushState(image, keepSegmenter = false) {
 
 function goTo(index) {
   if (index < 0 || index >= history.length) return false;
+  dropPending();
   closeFilter();
   historyIndex = index;
   draw(currentState());
@@ -103,6 +134,7 @@ function setImage(source, width, height) {
   original = snapshot();
   history = [original]; historyIndex = 0;
   countBase = countState = null;
+  dropPending();
   resetSegmenter();
   imageChanged();
   $('empty').hidden = true;
@@ -118,10 +150,15 @@ function stateBlob() {
   return new Promise(resolve => out.toBlob(resolve, 'image/png'));
 }
 
-$('undo').onclick = () => { if (goTo(historyIndex - 1)) status('Undone.'); };
+// Undo first throws away a result that was not applied yet.
+$('undo').onclick = () => {
+  if (discardPending()) status('Result discarded.');
+  else if (goTo(historyIndex - 1)) status('Undone.');
+};
 $('redo').onclick = () => { if (goTo(historyIndex + 1)) status('Redone.'); };
 $('reset').onclick = () => {
-  if (!hasImage || currentState() === original) return;
+  if (!hasImage) return;
+  if (currentState() === original) { if (discardPending()) status('Result discarded.'); return; }
   closeFilter();
   pushState(original);
   if (cropMode) startCrop();
@@ -137,6 +174,7 @@ window.addEventListener('keydown', event => {
 // ---------- Menus ----------
 
 function leaveTools() {
+  discardPending();
   closeFilter();
   warpMode = false; dragStart = null; canvas.style.cursor = '';
   setAiMode(null); clearSelection();
@@ -423,7 +461,6 @@ $('apply').onclick = async () => {
   closeFilter(); setMenu(null);
   status('Filter applied.');
 };
-$('cancel').onclick = () => { closeFilter(); status('Filter discarded.'); };
 
 // ---------- Warp & canvas pointer input ----------
 
@@ -444,7 +481,7 @@ const insideImage = p => p.x >= 0 && p.y >= 0 && p.x < canvas.width && p.y < can
 canvas.addEventListener('pointerdown', event => {
   if (cropMode) { cropPointerDown(event); return; }
   if (aiMode !== null) {
-    if (counting) return;
+    if (counting || removing || !samReady) return;
     const p = point(event);
     if (!insideImage(p)) return;
     aiPoints.push({ ...p, label: aiMode });
@@ -509,14 +546,19 @@ const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
 const clampPoint = p => ({ x: clamp(p.x, 0, cropImage.width), y: clamp(p.y, 0, cropImage.height) });
 const rectFrom = (a, b) => ({ x: Math.min(a.x, b.x), y: Math.min(a.y, b.y), w: Math.abs(b.x - a.x), h: Math.abs(b.y - a.y) });
 
-// What a pointer at p would grab: a corner (to resize), the inside (to move) or nothing (draw anew).
+// What a pointer at p would grab: a corner (to resize), an edge (to move) or nothing (draw anew, also inside).
 function cropHit(p) {
-  const { x, y, w, h } = cropRect, tolerance = 24 / displayScale();
+  const { x, y, w, h } = cropRect, tolerance = 24 / displayScale(), edge = 12 / displayScale();
   const corners = [[x, y, x + w, y + h], [x + w, y, x, y + h], [x, y + h, x + w, y], [x + w, y + h, x, y]];
   for (const [cx, cy, ax, ay] of corners) {
     if (Math.abs(p.x - cx) <= tolerance && Math.abs(p.y - cy) <= tolerance) return { mode: 'resize', anchor: { x: ax, y: ay } };
   }
-  if (p.x > x && p.x < x + w && p.y > y && p.y < y + h) return { mode: 'move', dx: p.x - x, dy: p.y - y };
+  const withinX = p.x >= x - edge && p.x <= x + w + edge, withinY = p.y >= y - edge && p.y <= y + h + edge;
+  const onVertical = withinY && (Math.abs(p.x - x) <= edge || Math.abs(p.x - x - w) <= edge);
+  const onHorizontal = withinX && (Math.abs(p.y - y) <= edge || Math.abs(p.y - y - h) <= edge);
+  // The full-image selection cannot move, so its edges start a new selection instead.
+  const full = w >= cropImage.width && h >= cropImage.height;
+  if (!full && (onVertical || onHorizontal)) return { mode: 'move', dx: p.x - x, dy: p.y - y };
   return null;
 }
 
@@ -608,12 +650,13 @@ const samButtons = kind => document.querySelectorAll(`[data-sam="${kind}"]`);
 function updateSamButtons() {
   samButtons('load').forEach(button => { button.hidden = samReady; button.disabled = samLoading; });
   ['positive', 'negative'].forEach(kind => samButtons(kind).forEach(button => {
-    button.disabled = !samReady || counting;
+    button.disabled = !samReady || counting || removing;
     button.classList.toggle('selected', samReady && aiMode === (kind === 'positive' ? 1 : 0));
   }));
-  samButtons('clear').forEach(button => { button.disabled = (!selectedMask && !countResult) || counting; });
-  $('inpaint').disabled = !selectedMask || counting;
+  samButtons('clear').forEach(button => { button.disabled = (!selectedMask && !countResult) || counting || removing; });
+  $('inpaint').disabled = !selectedMask || counting || removing;
   $('count').disabled = !selectedMask || counting;
+  updateApplyButtons();
 }
 
 function setAiMode(mode) { aiMode = mode; updateSamButtons(); }
@@ -698,17 +741,12 @@ function renderCount(base, result) {
   return outCtx.getImageData(0, 0, width, height);
 }
 
-// Store the annotated image in the history. Re-counting replaces the previous count
-// instead of stacking outlines on top of it.
+// Show the annotated image as a pending result; Apply adds it to the history. Re-counting
+// replaces the pending count instead of stacking outlines on top of it.
 function showCount(base, result) {
   const annotated = renderCount(base, result);
-  if (countState && currentState() === countState) {
-    history[historyIndex] = annotated;
-    draw(annotated);
-  } else {
-    pushState(annotated, true);
-  }
-  countBase = base; countState = annotated;
+  pending = { kind: 'count', image: annotated, base };
+  draw(annotated);
   maskCtx.clearRect(0, 0, maskCanvas.width, maskCanvas.height);
   maskCanvas.style.display = 'none';
   countResult = result;
@@ -746,18 +784,44 @@ samButtons('load').forEach(button => button.onclick = loadSam);
 samButtons('positive').forEach(button => button.onclick = () => { setAiMode(1); status('Tap the object to add a positive point.'); });
 samButtons('negative').forEach(button => button.onclick = () => { setAiMode(0); status('Tap the background to add an exclusion point.'); });
 samButtons('clear').forEach(button => button.onclick = () => {
+  if (pending?.kind === 'count') discardPending();
   clearSelection();
   setAiMode(samReady ? 1 : null);
   status('Selection cleared. Tap an object to start again.');
 });
+
+// Removal results stay pending until Apply, so several objects can be removed in a row.
+// After each removal the new image is analysed with the SAM model already in memory.
 $('inpaint').onclick = async () => {
-  if (!selectedMask) return status('Select an object with SAM first.');
+  if (!selectedMask || removing) return status('Select an object with SAM first.');
+  const request = pendingRequest, base = pending?.kind === 'remove' ? pending.image : currentState();
+  removing = true; updateSamButtons();
   try {
-    const result = await inpaintImage(currentState(), selectedMask, status);
-    pushState(result);
-    setAiMode(samReady ? 1 : null);
-    status('Selected object removed with local AI inpainting.');
+    const image = await inpaintImage(base, selectedMask, status);
+    if (request !== pendingRequest) return; // discarded or left the tool meanwhile
+    pending = { kind: 'remove', image };
+    draw(image);
+    clearSelection();
+    samReady = false; samLoading = true;
+    removing = false; updateSamButtons(); updateHistoryButtons();
+    await prepareSegmenter(canvas, status, image);
+    // The result may have been applied or discarded meanwhile: use the embeddings of what is shown now.
+    samReady = useSegmenter(segmentKey());
+    if (samReady && SAM_MENUS.has(openMenu)) setAiMode(1);
+    if (pending?.kind === 'remove') status('Object removed. Tap another object to remove it too, or Apply to keep the result.');
+    else if (samReady) status('SAM ready. Tap the object you want to remove.');
   } catch (error) { status(error.message || 'Inpainting failed.'); }
+  finally {
+    removing = false; samLoading = false;
+    if (!samReady) samReady = useSegmenter(segmentKey());
+    updateSamButtons(); updateHistoryButtons();
+  }
+};
+$('remove-apply').onclick = () => {
+  if (pending?.kind !== 'remove' || removing) return;
+  pushState(pending.image);
+  setAiMode(samReady ? 1 : null);
+  status('Removal applied. Use undo to go back.');
 };
 
 const countSimilarity = () => Number($('count-similarity').value) / 100;
@@ -765,7 +829,8 @@ async function runCount() {
   if (!selectedMask) return status('Tap an example object first.');
   const request = ++countRequest, reference = { data: selectedMask, width: canvas.width, height: canvas.height };
   // Count on the clean image, not on the outlines of an earlier count.
-  const base = countState && currentState() === countState ? countBase : currentState();
+  const base = pending?.kind === 'count' ? pending.base
+    : countState && currentState() === countState ? countBase : currentState();
   counting = true; updateSamButtons();
   try {
     const result = await countSimilarObjects(canvas, reference, countSimilarity(), status, () => request !== countRequest);
@@ -773,11 +838,19 @@ async function runCount() {
     counting = false;
     showCount(base, result);
     selectedMask = reference.data; updateSamButtons(); // keep the example so the count can be re-run
-    status(`Found ${result.count} object${result.count === 1 ? '' : 's'} similar to the example.`);
+    status(`Found ${result.count} object${result.count === 1 ? '' : 's'} similar to the example. Tap Apply to keep the result.`);
   } catch (error) { if (request === countRequest) status(error.message || 'Counting failed.'); }
   finally { if (request === countRequest) { counting = false; updateSamButtons(); } }
 }
 $('count').onclick = runCount;
+$('count-apply').onclick = () => {
+  if (pending?.kind !== 'count' || counting) return;
+  const { image, base } = pending;
+  pushState(image, true);
+  countBase = base; countState = image;
+  leaveTools(); setMenu(null);
+  status('Count applied. Use undo to go back.');
+};
 $('count-similarity').oninput = () => { $('count-similarity-value').textContent = `${$('count-similarity').value}%`; };
 $('count-similarity').onchange = () => { if (countResult && !counting) runCount(); };
 $('stylize').onclick = async () => {

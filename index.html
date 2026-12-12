@@ -20,7 +20,7 @@
   <main class="workspace" aria-label="Image workspace">
     <div id="empty" class="empty">
       <span>⬛▪️◾</span>
-      <h2>Make something wonderful with <i>pixels</i></h2>
+      <h2>Make something wonderful <br><i>with pixels</i></h2>
       <p>Take a photo or open an image to get started.<br><br>Your images stay on this device until you clear the browser cache or delete them in the info menu.<br>Nothing is uploaded to the internet.</p>
       <div class="empty-actions">
         <button id="empty-camera">📷 Start camera</button>
@@ -58,7 +58,6 @@
             <output id="amount-value">50</output>
           </label>
           <button id="apply">Apply</button>
-          <button id="cancel" class="quiet">Cancel</button>
         </div>
       </div>
 
@@ -70,7 +69,7 @@
           <button id="crop-flip-v">⇅ Flip vertically</button>
           <button id="crop-apply" class="shutter">Apply</button>
         </div>
-        <p class="ai-note">Drag on the image to select the area to keep; drag inside it to move it or at a corner to resize it.</p>
+        <p class="ai-note">Drag on the image to select the area to keep; drag inside it to select a smaller area, at a corner to resize it or on its border to move it.</p>
       </div>
 
       <div id="style-menu" class="menu" hidden>
@@ -94,8 +93,9 @@
           <button data-sam="negative" disabled>Exclude point</button>
           <button data-sam="clear" disabled>Clear selection</button>
           <button id="inpaint" disabled>Remove selected object · ~200 MB</button>
+          <button id="remove-apply" class="shutter" disabled>Apply</button>
         </div>
-        <p class="ai-note">Tap an object to select it, then remove it. Models download on first use and stay cached in this browser.</p>
+        <p class="ai-note">Tap an object to select it, then remove it. You can remove several objects, then Apply to keep the result. Models download on first use and stay cached in this browser.</p>
       </div>
 
       <div id="count-menu" class="menu" hidden>
@@ -107,12 +107,13 @@
         </div>
         <div class="controls">
           <label>Similarity
-            <input id="count-similarity" type="range" min="50" max="98" value="80">
+            <input id="count-similarity" type="range" min="0" max="100" value="80">
             <output id="count-similarity-value">80%</output>
           </label>
           <button id="count" disabled>Count similar objects</button>
+          <button id="count-apply" class="shutter" disabled>Apply</button>
         </div>
-        <p class="ai-note">Tap one example object, then count. Lower similarity finds more objects; higher is stricter.</p>
+        <p class="ai-note">Tap one example object, then count. Lower similarity finds more objects; higher is stricter. Apply keeps the result.</p>
       </div>
 
       <div id="gallery-menu" class="menu" hidden>
@@ -153,8 +154,8 @@
       <li><b>Crop</b>: drag a rectangle on the image, rotate or flip it, then <b>Apply</b> to keep the result in the undo history.</li>
       <li><b>Warp</b>: drag on the image to push pixels around.</li>
       <li><b>Style</b> repaints the image in a neural art style.</li>
-      <li><b>Remove</b>: tap an object to select it with SAM, then remove it with AI inpainting.</li>
-      <li><b>Count</b>: tap one example object; SAM then outlines and counts all similar objects in the image. The result is added to the undo history.</li>
+      <li><b>Remove</b>: tap an object to select it with SAM, then remove it with AI inpainting. Remove more objects if you like, then <b>Apply</b> to keep the result in the undo history.</li>
+      <li><b>Count</b>: tap one example object; SAM then outlines and counts all similar objects in the image. <b>Apply</b> adds the result to the undo history.</li>
       <li>🔄 resets to the original image, ↩️ / ↪️ undo and redo (Ctrl+Z / Ctrl+Y).</li>
       <li>You can also drop an image file onto the page.</li>
     </ul>

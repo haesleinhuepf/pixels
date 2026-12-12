@@ -136,11 +136,26 @@ async function loadOrt() {
   return ortPromise;
 }
 
-async function sessionFor(id, onProgress) {
+// The ONNX runtime to run our own models with. Once SAM is loaded, this is the runtime bundled
+// with Transformers.js that SAM runs on, so removal (LaMa) and counting share one runtime, its
+// WebAssembly instance and WebGPU device. The standalone runtime is only loaded when a model
+// is needed before SAM (style transfer).
+async function runtime() {
+  const samSession = samModel && Object.values(samModel.sessions ?? {})[0];
+  if (samSession?.constructor?.create) {
+    const Tensor = new samTypes.Tensor('float32', new Float32Array(1), [1]).ort_tensor.constructor;
+    return { InferenceSession: samSession.constructor, Tensor };
+  }
   const ort = await loadOrt();
-  if (activeSession && activeSessionId === id) return { ort, session: activeSession };
+  return { InferenceSession: ort.InferenceSession, Tensor: ort.Tensor };
+}
+
+let activeRuntime; // InferenceSession class the active session was created with
+async function sessionFor(id, onProgress) {
+  const ort = await runtime();
+  if (activeSession && activeSessionId === id && activeRuntime === ort.InferenceSession) return { ort, session: activeSession };
   if (activeSession) await activeSession.release();
-  activeSession = null; activeSessionId = null;
+  activeSession = null; activeSessionId = null; activeRuntime = null;
   const bytes = await getModel(id, onProgress);
   try {
     activeSession = await ort.InferenceSession.create(bytes, { executionProviders: ['webgpu'] });
@@ -149,7 +164,7 @@ async function sessionFor(id, onProgress) {
     activeSession = await ort.InferenceSession.create(bytes, { executionProviders: ['wasm'] });
     activeProvider = 'wasm';
   }
-  activeSessionId = id;
+  activeSessionId = id; activeRuntime = ort.InferenceSession;
   return { ort, session: activeSession };
 }
 
@@ -159,6 +174,7 @@ async function runModel(id, feeds, onProgress) {
   catch (error) {
     if (activeProvider !== 'webgpu') throw error;
     await session.release();
+    activeSession = null;
     const bytes = await getModel(id, onProgress);
     activeSession = await ort.InferenceSession.create(bytes, { executionProviders: ['wasm'] });
     activeProvider = 'wasm';
