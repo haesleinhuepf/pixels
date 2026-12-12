@@ -1,5 +1,5 @@
 import { processImageGPU, warpImageGPU } from './gpu.js';
-import { clearModelCache, countSimilarObjects, inpaintImage, modelCacheBytes, prepareSegmenter, resetSegmenter, segmentImage, stylizeImage } from './ai.js';
+import { clearModelCache, countSimilarObjects, inpaintImage, modelCacheBytes, prepareSegmenter, resetSegmenter, segmentImage, stylizeImage, useSegmenter } from './ai.js';
 
 const $ = id => document.getElementById(id);
 const canvas = $('canvas'), ctx = canvas.getContext('2d', { willReadFrequently: true });
@@ -38,7 +38,7 @@ function status(message) {
   element.classList.remove('faded');
   clearTimeout(statusTimer);
   // Progress messages (ending in an ellipsis) stay until replaced; others fade out.
-  if (!message.endsWith('…')) statusTimer = setTimeout(() => element.classList.add('faded'), 5000);
+  if (!message.endsWith('…')) statusTimer = setTimeout(() => element.classList.add('faded'), 9000);
 }
 
 // ---------- Image state & history ----------
@@ -53,7 +53,17 @@ function draw(image) {
   ctx.putImageData(image, 0, 0);
 }
 
-function imageChanged() { samReady = false; clearSelection(); resetSegmenter(); }
+// The image SAM embeddings belong to: a count annotation shares those of the image under it.
+function segmentKey() {
+  const state = currentState();
+  return countState && state === countState ? countBase : state;
+}
+
+function imageChanged() {
+  clearSelection();
+  samReady = useSegmenter(segmentKey());
+  updateSamButtons();
+}
 
 function updateHistoryButtons() {
   $('undo').disabled = historyIndex <= 0;
@@ -92,6 +102,8 @@ function setImage(source, width, height) {
   hasImage = true;
   original = snapshot();
   history = [original]; historyIndex = 0;
+  countBase = countState = null;
+  resetSegmenter();
   imageChanged();
   $('empty').hidden = true;
   canvas.style.display = 'block';
@@ -721,7 +733,7 @@ async function loadSam() {
   clearSelection();
   samLoading = true; updateSamButtons();
   try {
-    await prepareSegmenter(canvas, status);
+    await prepareSegmenter(canvas, status, segmentKey());
     samReady = true;
     setAiMode(1);
     status(openMenu === 'count-menu'

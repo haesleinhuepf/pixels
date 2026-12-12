@@ -166,8 +166,27 @@ async function runModel(id, feeds, onProgress) {
   }
 }
 
-export async function prepareSegmenter(canvas, onProgress = () => {}) {
-  onProgress('Loading the browser AI runtime and SAM 2.1 tiny model (~80 MB)…');
+// Image embeddings of the most recently prepared images, so returning to an image
+// (re-opening a menu, undo/redo) does not run the SAM encoder again.
+const EMBEDDING_CACHE_SIZE = 3;
+const embeddingCache = []; // [{ key, image, embeddings }], most recent first
+
+// Make the cached embeddings for `key` current. Returns false if there are none.
+export function useSegmenter(key) {
+  const index = samModel && key ? embeddingCache.findIndex(entry => entry.key === key) : -1;
+  if (index < 0) { samImage = null; samEmbeddings = null; return false; }
+  const [entry] = embeddingCache.splice(index, 1);
+  embeddingCache.unshift(entry);
+  samImage = entry.image; samEmbeddings = entry.embeddings;
+  return true;
+}
+
+export async function prepareSegmenter(canvas, onProgress = () => {}, key = null) {
+  if (useSegmenter(key) && samImage.width === canvas.width && samImage.height === canvas.height) {
+    onProgress('SAM ready. Add a positive or negative point on the image.');
+    return;
+  }
+  onProgress(samModel ? 'Analysing the image with SAM…' : 'Loading the browser AI runtime and SAM 2.1 tiny model (~80 MB)…');
   if (!samTypes) {
     const [moduleUrl, wasmPaths] = await Promise.all([
       cachedRuntimeUrl(`${TRANSFORMERS_DIST}transformers.min.js`, 'text/javascript'), runtimeWasmPaths(TRANSFORMERS_DIST)]);
@@ -192,6 +211,10 @@ export async function prepareSegmenter(canvas, onProgress = () => {}) {
   const processed = await samProcessor(samImage);
   samEmbeddings = await samModel.get_image_embeddings(processed);
   samImage = { processed, width: canvas.width, height: canvas.height };
+  if (key) {
+    embeddingCache.unshift({ key, image: samImage, embeddings: samEmbeddings });
+    embeddingCache.length = Math.min(embeddingCache.length, EMBEDDING_CACHE_SIZE);
+  }
   onProgress('SAM ready. Add a positive or negative point on the image.');
 }
 
@@ -387,7 +410,7 @@ export async function countSimilarObjects(canvas, reference, similarity = .8, on
 }
 
 export function resetSegmenter() {
-  samImage = null; samEmbeddings = null;
+  samImage = null; samEmbeddings = null; embeddingCache.length = 0;
 }
 
 const LAMA_SIZE = 512;
