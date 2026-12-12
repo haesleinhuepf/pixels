@@ -3,13 +3,13 @@
 A browser-only, mobile-friendly image editor. Images are processed on your device;
 there is no application server or account.
 
+You can access it at [https://haesleinhuepf.github.io/pixels]
+
 ## Run and deploy
 
-Serve this directory over localhost (for example, `python3 -m http.server 8000`)
+To develop it locally, just serve this directory over localhost (for example, `python3 -m http.server 8000`)
 and open <http://localhost:8000>. A secure context (HTTPS or localhost) is
 required for the camera, and motion sensors also require browser permission.
-For GitHub Pages, select **GitHub Actions** as the Pages source in repository
-settings. The deployment workflow runs on pushes to `main` or manually.
 
 ## Use
 
