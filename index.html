@@ -63,14 +63,7 @@
         </div>
       </div>
 
-      <div id="ai-menu" class="menu" hidden>
-        <div class="chips">
-          <button id="sam-load">Load SAM 2.1 · ~80 MB</button>
-          <button id="sam-positive" disabled>Add object point</button>
-          <button id="sam-negative" disabled>Exclude point</button>
-          <button id="sam-clear" disabled>Clear selection</button>
-          <button id="inpaint" disabled>Remove selected object · ~200 MB</button>
-        </div>
+      <div id="style-menu" class="menu" hidden>
         <div class="chips">
           <label class="ai-style">Style
             <select id="style-choice" aria-label="Neural style">
@@ -81,7 +74,35 @@
           </label>
           <button id="stylize">Apply style · ~7 MB</button>
         </div>
-        <p class="ai-note">Models download on first use and stay cached in this browser. Images are processed locally.</p>
+        <p class="ai-note">The model downloads on first use and stays cached in this browser. Images are processed locally.</p>
+      </div>
+
+      <div id="remove-menu" class="menu" hidden>
+        <div class="chips">
+          <button data-sam="load">Load SAM 2.1 · ~80 MB</button>
+          <button data-sam="positive" disabled>Add object point</button>
+          <button data-sam="negative" disabled>Exclude point</button>
+          <button data-sam="clear" disabled>Clear selection</button>
+          <button id="inpaint" disabled>Remove selected object · ~200 MB</button>
+        </div>
+        <p class="ai-note">Tap an object to select it, then remove it. Models download on first use and stay cached in this browser.</p>
+      </div>
+
+      <div id="count-menu" class="menu" hidden>
+        <div class="chips">
+          <button data-sam="load">Load SAM 2.1 · ~80 MB</button>
+          <button data-sam="positive" disabled>Add object point</button>
+          <button data-sam="negative" disabled>Exclude point</button>
+          <button data-sam="clear" disabled>Clear selection</button>
+        </div>
+        <div class="controls">
+          <label>Similarity
+            <input id="count-similarity" type="range" min="50" max="98" value="80">
+            <output id="count-similarity-value">80%</output>
+          </label>
+          <button id="count" disabled>Count similar objects</button>
+        </div>
+        <p class="ai-note">Tap one example object, then count. Lower similarity finds more objects; higher is stricter.</p>
       </div>
 
       <div id="gallery-menu" class="menu" hidden>
@@ -94,7 +115,9 @@
       <button id="tool-camera" data-menu="camera-menu"><span>📷</span>Camera</button>
       <button data-menu="filter-menu" data-needs-image><span>◉</span>Filters</button>
       <button id="tool-warp" data-needs-image><span>✧</span>Warp</button>
-      <button data-menu="ai-menu" data-needs-image><span>✺</span>AI</button>
+      <button data-menu="style-menu" data-needs-image><span>✺</span>Style</button>
+      <button data-menu="remove-menu" data-needs-image><span>⌫</span>Remove</button>
+      <button data-menu="count-menu" data-needs-image><span>#</span>Count</button>
       <button data-menu="gallery-menu"><span>▦</span>Gallery</button>
       <button id="download" data-needs-image><span>⤓</span>Download</button>
       <button id="tool-info"><span>ⓘ</span>Info</button>
@@ -112,7 +135,9 @@
       <li><b>Camera</b> takes a photo; <b>Switch camera</b> toggles between cameras; <b>Add scene</b> stitches several overlapping photos using your phone's motion sensors; <b>Upload image</b> opens a picture from your device.</li>
       <li><b>Filters</b> preview live while you move the slider. <b>Apply</b> keeps the result.</li>
       <li><b>Warp</b>: drag on the image to push pixels around.</li>
-      <li><b>AI</b>: tap an object to select it with SAM, then remove it, or apply a neural art style.</li>
+      <li><b>Style</b> repaints the image in a neural art style.</li>
+      <li><b>Remove</b>: tap an object to select it with SAM, then remove it with AI inpainting.</li>
+      <li><b>Count</b>: tap one example object; SAM then outlines and counts all similar objects in the image. The result is added to the undo history.</li>
       <li>🔄 resets to the original image, ↩️ / ↪️ undo and redo (Ctrl+Z / Ctrl+Y).</li>
       <li>You can also drop an image file onto the page.</li>
     </ul>

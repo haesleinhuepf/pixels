@@ -1,6 +1,6 @@
 import { processImageGPU, warpImageGPU } from './gpu.js';
 import { POINTWISE } from './processing.js';
-import { clearModelCache, inpaintImage, modelCacheBytes, prepareSegmenter, resetSegmenter, segmentImage, stylizeImage } from './ai.js';
+import { clearModelCache, countSimilarObjects, inpaintImage, modelCacheBytes, prepareSegmenter, resetSegmenter, segmentImage, stylizeImage } from './ai.js';
 
 const $ = id => document.getElementById(id);
 const canvas = $('canvas'), ctx = canvas.getContext('2d', { willReadFrequently: true });
@@ -19,6 +19,9 @@ let openMenu = null, stream = null, facingMode = 'environment', orientation = nu
 let selectedEffect = null, previewJob = null, previewDirty = false, previewToken = 0, previewShown = false;
 let warpMode = false, dragStart = null, warpQueue = Promise.resolve();
 let aiMode = null, aiPoints = [], selectedMask = null, segmentRequest = 0;
+let samReady = false, samLoading = false, counting = false, countResult = null, countRequest = 0;
+let countBase = null, countState = null; // image before counting, and the annotated history state
+const SAM_MENUS = new Set(['remove-menu', 'count-menu']);
 
 let statusTimer;
 function status(message) {
@@ -42,7 +45,7 @@ function draw(image) {
   ctx.putImageData(image, 0, 0);
 }
 
-function imageChanged() { clearSelection(); resetSegmenter(); }
+function imageChanged() { samReady = false; clearSelection(); resetSegmenter(); }
 
 function updateHistoryButtons() {
   $('undo').disabled = historyIndex <= 0;
@@ -50,13 +53,15 @@ function updateHistoryButtons() {
   $('reset').disabled = !hasImage || currentState() === original;
 }
 
-function pushState(image) {
+// keepSegmenter: the change only annotates the image (count outlines), so the SAM
+// embeddings of the image underneath stay valid.
+function pushState(image, keepSegmenter = false) {
   history = history.slice(0, historyIndex + 1);
   history.push(image);
   if (history.length > MAX_HISTORY) history.shift();
   historyIndex = history.length - 1;
   draw(image);
-  imageChanged();
+  if (!keepSegmenter) imageChanged();
   updateHistoryButtons();
 }
 
@@ -112,7 +117,7 @@ window.addEventListener('keydown', event => {
 function leaveTools() {
   closeFilter();
   warpMode = false; dragStart = null; canvas.style.cursor = '';
-  aiMode = null;
+  setAiMode(null); clearSelection();
   stopCamera();
 }
 
@@ -130,6 +135,10 @@ document.querySelectorAll('[data-menu]').forEach(button => button.addEventListen
   leaveTools();
   setMenu(wasOpen ? null : id);
   if (!wasOpen && id === 'camera-menu') startCamera();
+  if (!wasOpen && SAM_MENUS.has(id) && samReady) {
+    setAiMode(1);
+    status(id === 'count-menu' ? 'Tap one example object to count.' : 'Tap the object you want to remove.');
+  }
 }));
 
 $('tool-warp').onclick = () => {
@@ -401,6 +410,7 @@ const insideImage = p => p.x >= 0 && p.y >= 0 && p.x < canvas.width && p.y < can
 
 canvas.addEventListener('pointerdown', event => {
   if (aiMode !== null) {
+    if (counting) return;
     const p = point(event);
     if (!insideImage(p)) return;
     aiPoints.push({ ...p, label: aiMode });
@@ -425,14 +435,28 @@ canvas.addEventListener('pointercancel', () => { dragStart = null; });
 
 // ---------- AI ----------
 
+const samButtons = kind => document.querySelectorAll(`[data-sam="${kind}"]`);
+
+function updateSamButtons() {
+  samButtons('load').forEach(button => { button.hidden = samReady; button.disabled = samLoading; });
+  ['positive', 'negative'].forEach(kind => samButtons(kind).forEach(button => {
+    button.disabled = !samReady || counting;
+    button.classList.toggle('selected', samReady && aiMode === (kind === 'positive' ? 1 : 0));
+  }));
+  samButtons('clear').forEach(button => { button.disabled = (!selectedMask && !countResult) || counting; });
+  $('inpaint').disabled = !selectedMask || counting;
+  $('count').disabled = !selectedMask || counting;
+}
+
+function setAiMode(mode) { aiMode = mode; updateSamButtons(); }
+
 function clearSelection() {
-  segmentRequest++;
-  selectedMask = null; aiPoints = [];
+  segmentRequest++; countRequest++; counting = false;
+  selectedMask = null; aiPoints = []; countResult = null;
   maskCanvas.width = canvas.width; maskCanvas.height = canvas.height;
   maskCtx.clearRect(0, 0, maskCanvas.width, maskCanvas.height);
   maskCanvas.style.display = 'none';
-  $('sam-positive').disabled = true; $('sam-negative').disabled = true;
-  $('sam-clear').disabled = true; $('inpaint').disabled = true;
+  updateSamButtons();
 }
 
 function showMask(mask) {
@@ -444,8 +468,67 @@ function showMask(mask) {
   }
   maskCtx.putImageData(image, 0, 0);
   maskCanvas.style.display = 'block';
-  selectedMask = mask.data;
-  $('sam-clear').disabled = false; $('inpaint').disabled = false;
+  selectedMask = mask.data; countResult = null;
+  updateSamButtons();
+}
+
+// Draw the outline of every counted object and its number onto a copy of `base`.
+function renderCount(base, result) {
+  const { labels, width, height, objects } = result;
+  const overlay = document.createElement('canvas');
+  overlay.width = width; overlay.height = height;
+  const overlayCtx = overlay.getContext('2d');
+  const image = overlayCtx.createImageData(width, height), radius = Math.max(1, Math.round(Math.max(width, height) / 600));
+  const edge = new Uint8Array(width * height);
+  for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
+    const i = y * width + x, label = labels[i];
+    if (label && (x === 0 || y === 0 || x === width - 1 || y === height - 1 ||
+      labels[i - 1] !== label || labels[i + 1] !== label || labels[i - width] !== label || labels[i + width] !== label)) edge[i] = 1;
+  }
+  for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
+    const i = y * width + x;
+    if (labels[i]) { image.data[i * 4] = 255; image.data[i * 4 + 1] = 214; image.data[i * 4 + 2] = 90; image.data[i * 4 + 3] = 40; }
+    if (!edge[i]) continue;
+    for (let dy = -radius; dy <= radius; dy++) for (let dx = -radius; dx <= radius; dx++) {
+      const xx = x + dx, yy = y + dy;
+      if (xx < 0 || yy < 0 || xx >= width || yy >= height) continue;
+      const j = (yy * width + xx) * 4;
+      image.data[j] = 255; image.data[j + 1] = 214; image.data[j + 2] = 90; image.data[j + 3] = 255;
+    }
+  }
+  overlayCtx.putImageData(image, 0, 0);
+
+  const out = document.createElement('canvas');
+  out.width = width; out.height = height;
+  const outCtx = out.getContext('2d', { willReadFrequently: true });
+  outCtx.putImageData(base, 0, 0);
+  outCtx.drawImage(overlay, 0, 0);
+  const fontSize = Math.max(12, Math.round(Math.max(width, height) / 70));
+  outCtx.font = `bold ${fontSize}px system-ui, sans-serif`;
+  outCtx.textAlign = 'center'; outCtx.textBaseline = 'middle';
+  outCtx.lineWidth = Math.max(2, fontSize / 5); outCtx.strokeStyle = '#0b0b14'; outCtx.fillStyle = '#fff';
+  objects.forEach((object, index) => {
+    outCtx.strokeText(String(index + 1), object.x, object.y);
+    outCtx.fillText(String(index + 1), object.x, object.y);
+  });
+  return outCtx.getImageData(0, 0, width, height);
+}
+
+// Store the annotated image in the history. Re-counting replaces the previous count
+// instead of stacking outlines on top of it.
+function showCount(base, result) {
+  const annotated = renderCount(base, result);
+  if (countState && currentState() === countState) {
+    history[historyIndex] = annotated;
+    draw(annotated);
+  } else {
+    pushState(annotated, true);
+  }
+  countBase = base; countState = annotated;
+  maskCtx.clearRect(0, 0, maskCanvas.width, maskCanvas.height);
+  maskCanvas.style.display = 'none';
+  countResult = result;
+  updateHistoryButtons(); updateSamButtons();
 }
 
 async function updateSegmentation() {
@@ -455,43 +538,67 @@ async function updateSegmentation() {
     const mask = await segmentImage(canvas, aiPoints);
     if (request !== segmentRequest) return;
     showMask(mask);
-    status(`Object selected (score ${Number(mask.score).toFixed(2)}). Add more points to refine it.`);
-  } catch (error) { status(error.message || 'Segmentation failed.'); }
+    status(openMenu === 'count-menu'
+      ? `Example selected (score ${Number(mask.score).toFixed(2)}). Refine it with more points, or tap Count similar objects.`
+      : `Object selected (score ${Number(mask.score).toFixed(2)}). Add more points to refine it.`);
+  } catch (error) { if (request === segmentRequest) status(error.message || 'Segmentation failed.'); }
 }
 
-$('sam-load').onclick = async () => {
-  if (!hasImage) return;
-  aiMode = null; clearSelection();
+samButtons('load').forEach(button => button.onclick = async () => {
+  if (!hasImage || samLoading) return;
+  clearSelection();
+  samLoading = true; updateSamButtons();
   try {
     await prepareSegmenter(canvas, status);
-    $('sam-positive').disabled = false; $('sam-negative').disabled = false;
-    aiMode = 1;
-    status('SAM ready. Tap the object to select it; use Exclude point to tap background.');
+    samReady = true;
+    setAiMode(1);
+    status(openMenu === 'count-menu'
+      ? 'SAM ready. Tap one example of the objects you want to count.'
+      : 'SAM ready. Tap the object to select it; use Exclude point to tap background.');
   } catch (error) { status(error.message || 'Could not load the SAM model.'); }
-};
-$('sam-positive').onclick = () => { aiMode = 1; status('Tap the object to add a positive point.'); };
-$('sam-negative').onclick = () => { aiMode = 0; status('Tap the background to add an exclusion point.'); };
-$('sam-clear').onclick = () => {
-  const ready = !$('sam-positive').disabled;
+  finally { samLoading = false; updateSamButtons(); }
+});
+samButtons('positive').forEach(button => button.onclick = () => { setAiMode(1); status('Tap the object to add a positive point.'); });
+samButtons('negative').forEach(button => button.onclick = () => { setAiMode(0); status('Tap the background to add an exclusion point.'); });
+samButtons('clear').forEach(button => button.onclick = () => {
   clearSelection();
-  $('sam-positive').disabled = !ready; $('sam-negative').disabled = !ready;
-  aiMode = ready ? 1 : null;
-  status('Selection cleared. Tap the object to start again.');
-};
+  setAiMode(samReady ? 1 : null);
+  status('Selection cleared. Tap an object to start again.');
+});
 $('inpaint').onclick = async () => {
   if (!selectedMask) return status('Select an object with SAM first.');
   try {
     const result = await inpaintImage(currentState(), selectedMask, status);
-    aiMode = null;
     pushState(result);
+    setAiMode(samReady ? 1 : null);
     status('Selected object removed with local AI inpainting.');
   } catch (error) { status(error.message || 'Inpainting failed.'); }
 };
+
+const countSimilarity = () => Number($('count-similarity').value) / 100;
+async function runCount() {
+  if (!selectedMask) return status('Tap an example object first.');
+  const request = ++countRequest, reference = { data: selectedMask, width: canvas.width, height: canvas.height };
+  // Count on the clean image, not on the outlines of an earlier count.
+  const base = countState && currentState() === countState ? countBase : currentState();
+  counting = true; updateSamButtons();
+  try {
+    const result = await countSimilarObjects(canvas, reference, countSimilarity(), status, () => request !== countRequest);
+    if (!result || request !== countRequest) return;
+    counting = false;
+    showCount(base, result);
+    selectedMask = reference.data; updateSamButtons(); // keep the example so the count can be re-run
+    status(`Found ${result.count} object${result.count === 1 ? '' : 's'} similar to the example.`);
+  } catch (error) { if (request === countRequest) status(error.message || 'Counting failed.'); }
+  finally { if (request === countRequest) { counting = false; updateSamButtons(); } }
+}
+$('count').onclick = runCount;
+$('count-similarity').oninput = () => { $('count-similarity-value').textContent = `${$('count-similarity').value}%`; };
+$('count-similarity').onchange = () => { if (countResult && !counting) runCount(); };
 $('stylize').onclick = async () => {
   if (!hasImage) return;
   try {
     const result = await stylizeImage(canvas, $('style-choice').value, status);
-    aiMode = null;
     pushState(result);
     status('Neural style applied.');
   } catch (error) { status(error.message || 'Style transfer failed.'); }

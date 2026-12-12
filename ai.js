@@ -195,12 +195,16 @@ export async function prepareSegmenter(canvas, onProgress = () => {}) {
   onProgress('SAM ready. Add a positive or negative point on the image.');
 }
 
-export async function segmentImage(canvas, points) {
+function assertSegmenter(canvas) {
   if (!samModel || !samEmbeddings || !samImage || samImage.width !== canvas.width || samImage.height !== canvas.height) {
     throw new Error('Load the SAM model for this image first.');
   }
-  if (!points.some(point => point.label === 1)) throw new Error('Add at least one positive point first.');
-  const { Tensor, RawImage } = samTypes;
+}
+
+// Run the SAM decoder for point prompts (image coordinates). Returns the candidate
+// masks at image resolution, stored channel-first: data[k * width * height + i].
+async function predictMasks(canvas, points) {
+  const { Tensor } = samTypes;
   const resized = samImage.processed.reshaped_input_sizes[0];
   const scaledPoints = points.map(point => [
     point.x * resized[1] / canvas.width,
@@ -211,12 +215,175 @@ export async function segmentImage(canvas, points) {
   const inputLabels = new Tensor('int64', labels, [1, 1, points.length]);
   const { pred_masks, iou_scores } = await samModel({ ...samEmbeddings, input_points: inputPoints, input_labels: inputLabels });
   const masks = await samProcessor.post_process_masks(pred_masks, samImage.processed.original_sizes, samImage.processed.reshaped_input_sizes);
-  const mask = RawImage.fromTensor(masks[0][0]);
+  const tensor = masks[0][0], [count, height, width] = tensor.dims.slice(-3);
+  return { data: tensor.data, count, width, height, scores: Array.from(iou_scores.data, Number) };
+}
+
+function pickMask(masks, index) {
+  const length = masks.width * masks.height, output = new Uint8Array(length), offset = index * length;
+  let area = 0;
+  for (let i = 0; i < length; i++) if (masks.data[offset + i]) { output[i] = 1; area++; }
+  return { data: output, width: masks.width, height: masks.height, score: masks.scores[index], area };
+}
+
+export async function segmentImage(canvas, points) {
+  assertSegmenter(canvas);
+  if (!points.some(point => point.label === 1)) throw new Error('Add at least one positive point first.');
+  const masks = await predictMasks(canvas, points);
   let best = 0;
-  for (let i = 1; i < iou_scores.data.length; i++) if (iou_scores.data[i] > iou_scores.data[best]) best = i;
-  const length = mask.width * mask.height, output = new Uint8Array(length);
-  for (let i = 0; i < length; i++) output[i] = mask.data[i * iou_scores.data.length + best] ? 1 : 0;
-  return { data: output, width: mask.width, height: mask.height, score: iou_scores.data[best] };
+  for (let i = 1; i < masks.scores.length; i++) if (masks.scores[i] > masks.scores[best]) best = i;
+  return pickMask(masks, best);
+}
+
+// ---------- Counting similar objects ----------
+
+const halfToFloat = h => {
+  const exponent = (h >> 10) & 31, fraction = h & 1023, sign = h & 32768 ? -1 : 1;
+  if (exponent === 0) return sign * 2 ** -14 * (fraction / 1024);
+  if (exponent === 31) return fraction ? NaN : sign * Infinity;
+  return sign * 2 ** (exponent - 15) * (1 + fraction / 1024);
+};
+
+// The lowest-resolution SAM encoder feature map ([1, C, h, w], e.g. 256×64×64) as
+// unit-length feature vectors per grid cell, stored cell-major: features[cell * C + c].
+async function featureGrid() {
+  const tensors = Object.values(samEmbeddings).filter(tensor => tensor?.dims?.length === 4);
+  if (!tensors.length) throw new Error('SAM did not provide image features.');
+  const tensor = tensors.reduce((a, b) => (b.dims[2] * b.dims[3] < a.dims[2] * a.dims[3] ? b : a));
+  const [, channels, height, width] = tensor.dims;
+  let raw;
+  try { raw = tensor.data; } catch { raw = await tensor.ort_tensor.getData(); }
+  const fp16 = tensor.type === 'float16' && raw instanceof Uint16Array, cells = width * height;
+  const features = new Float32Array(cells * channels);
+  for (let c = 0; c < channels; c++) for (let i = 0; i < cells; i++) {
+    const value = raw[c * cells + i];
+    features[i * channels + c] = fp16 ? halfToFloat(value) : value;
+  }
+  for (let i = 0; i < cells; i++) {
+    let norm = 0;
+    for (let c = 0; c < channels; c++) norm += features[i * channels + c] ** 2;
+    norm = Math.sqrt(norm) || 1;
+    for (let c = 0; c < channels; c++) features[i * channels + c] /= norm;
+  }
+  // Grid cell size in image pixels (the encoder input is the resized image, possibly padded).
+  const resized = samImage.processed.reshaped_input_sizes[0];
+  const inputDims = samImage.processed.pixel_values.dims;
+  const cellX = inputDims[3] / width * samImage.width / resized[1];
+  const cellY = inputDims[2] / height * samImage.height / resized[0];
+  return { features, channels, width, height, cellX, cellY };
+}
+
+// Normalized mean feature of the grid cells a mask covers (centre sampled).
+function maskFeature(grid, mask, imageWidth, imageHeight) {
+  const { features, channels, width, height, cellX, cellY } = grid, sum = new Float32Array(channels);
+  let used = 0;
+  for (let gy = 0; gy < height; gy++) for (let gx = 0; gx < width; gx++) {
+    const x = Math.floor((gx + .5) * cellX), y = Math.floor((gy + .5) * cellY);
+    if (x >= imageWidth || y >= imageHeight || !mask[y * imageWidth + x]) continue;
+    const offset = (gy * width + gx) * channels;
+    for (let c = 0; c < channels; c++) sum[c] += features[offset + c];
+    used++;
+  }
+  if (!used) return null;
+  let norm = 0;
+  for (let c = 0; c < channels; c++) norm += sum[c] ** 2;
+  norm = Math.sqrt(norm) || 1;
+  for (let c = 0; c < channels; c++) sum[c] /= norm;
+  return sum;
+}
+
+const dot = (a, features, offset) => {
+  let total = 0;
+  for (let c = 0; c < a.length; c++) total += a[c] * features[offset + c];
+  return total;
+};
+
+/**
+ * Find objects that look like the example object `reference` (a mask from segmentImage).
+ * The example's SAM feature vector is compared to every location of the image; each
+ * sufficiently similar, not yet covered location is segmented with SAM and kept when its
+ * size and appearance match the example. `similarity` (0–1) sets how strict the match is.
+ * Returns a label image (0 = background, 1…count) and the objects' centres.
+ */
+export async function countSimilarObjects(canvas, reference, similarity = .8, onProgress = () => {}, cancelled = () => false) {
+  assertSegmenter(canvas);
+  const { width: imageWidth, height: imageHeight } = canvas, length = imageWidth * imageHeight;
+  if (!reference || reference.data.length !== length) throw new Error('Select an example object first.');
+  const referenceArea = reference.data.reduce((sum, value) => sum + value, 0);
+  if (!referenceArea) throw new Error('Select an example object first.');
+
+  const grid = await featureGrid(), { features, channels, width, height, cellX, cellY } = grid;
+  const prototype = maskFeature(grid, reference.data, imageWidth, imageHeight)
+    || (() => { // object smaller than a grid cell: use the cell under its centre
+      let sx = 0, sy = 0;
+      for (let i = 0; i < length; i++) if (reference.data[i]) { sx += i % imageWidth; sy += Math.floor(i / imageWidth); }
+      const gx = Math.min(width - 1, Math.floor(sx / referenceArea / cellX));
+      const gy = Math.min(height - 1, Math.floor(sy / referenceArea / cellY));
+      return features.slice((gy * width + gx) * channels, (gy * width + gx + 1) * channels);
+    })();
+
+  const cells = width * height, scores = new Float32Array(cells);
+  for (let i = 0; i < cells; i++) scores[i] = dot(prototype, features, i * channels);
+  // Scale the threshold by how similar the example's own cells are to its mean feature,
+  // so the same setting behaves alike for uniform and for textured objects.
+  let own = 0, ownCells = 0;
+  for (let gy = 0; gy < height; gy++) for (let gx = 0; gx < width; gx++) {
+    const x = Math.floor((gx + .5) * cellX), y = Math.floor((gy + .5) * cellY);
+    if (x < imageWidth && y < imageHeight && reference.data[y * imageWidth + x]) { own += scores[gy * width + gx]; ownCells++; }
+  }
+  const threshold = similarity * (ownCells ? own / ownCells : 1);
+
+  // Candidate locations: local maxima of the similarity map above the threshold.
+  const candidates = [];
+  for (let gy = 0; gy < height; gy++) for (let gx = 0; gx < width; gx++) {
+    const score = scores[gy * width + gx];
+    if (score < threshold) continue;
+    let peak = true;
+    for (let dy = -1; dy <= 1 && peak; dy++) for (let dx = -1; dx <= 1; dx++) {
+      const x = gx + dx, y = gy + dy;
+      if ((dx || dy) && x >= 0 && y >= 0 && x < width && y < height && scores[y * width + x] > score) { peak = false; break; }
+    }
+    if (peak) candidates.push({ x: Math.min(imageWidth - 1, (gx + .5) * cellX), y: Math.min(imageHeight - 1, (gy + .5) * cellY), score });
+  }
+  candidates.sort((a, b) => b.score - a.score);
+  const MAX_CANDIDATES = 300;
+  candidates.length = Math.min(candidates.length, MAX_CANDIDATES);
+
+  const labels = new Uint16Array(length), objects = [];
+  const accept = mask => {
+    const label = objects.length + 1;
+    let sx = 0, sy = 0, area = 0;
+    for (let i = 0; i < length; i++) if (mask[i] && !labels[i]) {
+      labels[i] = label; sx += i % imageWidth; sy += Math.floor(i / imageWidth); area++;
+    }
+    objects.push({ x: sx / area, y: sy / area, area });
+  };
+  accept(reference.data);
+
+  const logRatio = area => Math.abs(Math.log(area / referenceArea));
+  for (let n = 0; n < candidates.length; n++) {
+    if (cancelled()) return null;
+    const candidate = candidates[n];
+    if (labels[Math.floor(candidate.y) * imageWidth + Math.floor(candidate.x)]) continue;
+    onProgress(`Looking for similar objects: ${n + 1} of ${candidates.length} locations, ${objects.length} found…`);
+    const masks = await predictMasks(canvas, [{ ...candidate, label: 1 }]);
+    // Of SAM's mask proposals, prefer the one closest in size to the example.
+    let best = null;
+    for (let k = 0; k < masks.count; k++) {
+      if (masks.scores[k] < .5) continue;
+      const mask = pickMask(masks, k);
+      if (!mask.area || logRatio(mask.area) > Math.log(3)) continue;
+      if (!best || logRatio(mask.area) < logRatio(best.area)) best = mask;
+    }
+    if (!best) continue;
+    let overlap = 0;
+    for (let i = 0; i < length; i++) if (best.data[i] && labels[i]) overlap++;
+    if (overlap > best.area * .3) continue;
+    const feature = maskFeature(grid, best.data, imageWidth, imageHeight);
+    if (feature && dot(prototype, feature, 0) < threshold) continue;
+    accept(best.data);
+  }
+  return { labels, width: imageWidth, height: imageHeight, objects, count: objects.length };
 }
 
 export function resetSegmenter() {

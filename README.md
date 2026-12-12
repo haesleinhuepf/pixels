@@ -28,11 +28,19 @@ Filters and warping use WebGPU when available, with a CPU fallback. The top bar
 offers reset to original, multi-step undo and redo (up to 20 steps, Ctrl+Z /
 Ctrl+Y). Images are limited to 1600 pixels on their longest side.
 
-The **AI** menu provides point-guided SAM 2.1 object segmentation, LaMa object
-removal, and neural style transfer (Candy, Mosaic, Udnie, Rain Princess, and
-Pointillism). Select an object point and optionally add exclusion points to
-refine its mask, then remove the object. Each model is downloaded on first use
-and cached in your browser.
+Three AI tools are available:
+
+- **Style** applies a neural style (Candy, Mosaic, Udnie, Rain Princess, or
+  Pointillism).
+- **Remove** uses point-guided SAM 2.1 segmentation and LaMa inpainting. Tap an
+  object, optionally add exclusion points to refine its mask, then remove it.
+- **Count** uses the same SAM 2.1 model. Tap one example object; its SAM image
+  features are compared with the rest of the image, each similar location is
+  segmented, and masks that match the example in size and appearance are
+  outlined and numbered. The annotated image is added to the undo history;
+  changing the similarity slider re-counts and replaces that step.
+
+Each model is downloaded on first use and cached in your browser.
 Object removal inpaints a region around the selection at 512 × 512 and blends
 the filled pixels back into the full-resolution image.
 Style transfer runs on a 224 × 224 preview and scales the result back to the
