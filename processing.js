@@ -1,26 +1,70 @@
 const clamp = (v, min, max) => Math.min(max, Math.max(min, v));
 
-function neighborhood(image, operation) {
-  const { width, height, data } = image;
-  const out = new ImageData(width, height);
-  const weights = [1, 2, 1, 2, 4, 2, 1, 2, 1];
-  for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
-    const values = [[], [], []];
-    for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
-      const i = (clamp(y + dy, 0, height - 1) * width + clamp(x + dx, 0, width - 1)) * 4;
-      for (let c = 0; c < 3; c++) values[c].push(data[i + c]);
+// Truncated, normalized Gaussian kernel (default radius 3σ).
+export function gaussianKernel(sigma, radius = Math.ceil(3 * sigma)) {
+  const weights = [];
+  for (let k = -radius; k <= radius; k++) weights.push(Math.exp(-k * k / (2 * sigma * sigma)));
+  const total = weights.reduce((a, b) => a + b, 0);
+  return weights.map(w => w / total);
+}
+
+// One 1D pass of a separable filter along x (axis 0) or y (axis 1), clamped at the borders.
+// operation: 'min', 'max', or 'weighted' with weights of length 2 * radius + 1.
+function pass1D(data, width, height, axis, radius, operation, weights) {
+  const out = new Uint8ClampedArray(data);
+  const [length, lines, step, lineStep] = axis === 0 ? [width, height, 4, width * 4] : [height, width, width * 4, 4];
+  for (let line = 0; line < lines; line++) {
+    const base = line * lineStep;
+    for (let c = 0; c < 3; c++) for (let i = 0; i < length; i++) {
+      let acc = operation === 'min' ? 255 : 0;
+      for (let k = -radius; k <= radius; k++) {
+        const v = data[base + clamp(i + k, 0, length - 1) * step + c];
+        if (operation === 'min') { if (v < acc) acc = v; }
+        else if (operation === 'max') { if (v > acc) acc = v; }
+        else acc += v * weights[k + radius];
+      }
+      out[base + i * step + c] = acc;
     }
-    const i = (y * width + x) * 4;
-    for (let c = 0; c < 3; c++) {
-      const v = values[c];
-      if (operation === 'median') out.data[i + c] = v.sort((a, b) => a - b)[4];
-      else if (operation === 'min') out.data[i + c] = Math.min(...v);
-      else if (operation === 'max') out.data[i + c] = Math.max(...v);
-      else out.data[i + c] = v.reduce((sum, n, j) => sum + n * (operation === 'gaussian' ? weights[j] : 1), 0) / (operation === 'gaussian' ? 16 : 9);
-    }
-    out.data[i + 3] = data[i + 3];
   }
   return out;
+}
+
+const separable = (data, width, height, radius, operation, weights) =>
+  pass1D(pass1D(data, width, height, 0, radius, operation, weights), width, height, 1, radius, operation, weights);
+
+// Median over a (2r+1)² window, using a sliding histogram per row and channel.
+function median(data, width, height, radius) {
+  const out = new Uint8ClampedArray(data), half = ((2 * radius + 1) ** 2 + 1) / 2;
+  const histogram = new Uint32Array(256);
+  for (let c = 0; c < 3; c++) for (let y = 0; y < height; y++) {
+    histogram.fill(0);
+    const column = (x, delta) => {
+      const px = clamp(x, 0, width - 1);
+      for (let dy = -radius; dy <= radius; dy++) histogram[data[(clamp(y + dy, 0, height - 1) * width + px) * 4 + c]] += delta;
+    };
+    for (let dx = -radius; dx <= radius; dx++) column(dx, 1);
+    for (let x = 0; x < width; x++) {
+      let v = 0;
+      for (let count = histogram[0]; count < half; count += histogram[++v]);
+      out[(y * width + x) * 4 + c] = v;
+      column(x - radius, -1); column(x + radius + 1, 1);
+    }
+  }
+  return out;
+}
+
+// Neighbourhood filter with radius r (window (2r+1)²); for 'gaussian', amount is sigma.
+function neighborhood(image, operation, amount) {
+  const { width, height, data } = image;
+  let out;
+  if (amount <= 0) out = new Uint8ClampedArray(data);
+  else if (operation === 'median') out = median(data, width, height, amount);
+  else if (operation === 'min' || operation === 'max') out = separable(data, width, height, amount, operation);
+  else if (operation === 'gaussian') {
+    const weights = gaussianKernel(amount);
+    out = separable(data, width, height, (weights.length - 1) / 2, 'weighted', weights);
+  } else out = separable(data, width, height, amount, 'weighted', new Array(2 * amount + 1).fill(1 / (2 * amount + 1)));
+  return new ImageData(out, width, height);
 }
 
 function sample(image, x, y, out, index) {
@@ -52,7 +96,9 @@ export function adjustImage(image, effect, value) {
   return new ImageData(out, image.width, image.height);
 }
 
-export function processImage(image, effect, strength) {
+// amount: radius in pixels (sigma for gaussian) for neighbourhood filters and edge blur
+// (Gaussian with σ = radius / 3); 0..1 strength for fisheye.
+export function processImage(image, effect, amount) {
   const { width, height, data } = image;
   if (effect === 'fisheye') {
     const out = new ImageData(width, height);
@@ -60,26 +106,29 @@ export function processImage(image, effect, strength) {
     for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
       const nx = (x - cx) / (width / 2), ny = (y - cy) / (height / 2);
       const r = Math.min(1, Math.hypot(nx, ny));
-      const scale = 1 - strength * .7 * (1 - r) ** 2;
+      const scale = 1 - amount * .7 * (1 - r) ** 2;
       sample(image, cx + (x - cx) * scale, cy + (y - cy) * scale, out.data, (y * width + x) * 4);
     }
     return out;
   }
-  let filtered;
   if (effect === 'tophat') {
-    const opened = neighborhood(neighborhood(image, 'min'), 'max');
-    filtered = new ImageData(width, height);
+    const opened = neighborhood(neighborhood(image, 'min', amount), 'max', amount);
+    const out = new ImageData(width, height);
     for (let i = 0; i < data.length; i += 4) {
-      for (let c = 0; c < 3; c++) filtered.data[i + c] = Math.max(0, data[i + c] - opened.data[i + c]);
-      filtered.data[i + 3] = data[i + 3];
+      for (let c = 0; c < 3; c++) out.data[i + c] = Math.max(0, data[i + c] - opened.data[i + c]);
+      out.data[i + 3] = data[i + 3];
     }
-  } else filtered = neighborhood(image, effect === 'edgeblur' ? 'gaussian' : effect);
+    return out;
+  }
+  if (effect !== 'edgeblur') return neighborhood(image, effect, amount);
+  if (amount <= 0) return new ImageData(new Uint8ClampedArray(data), width, height);
+  const blurred = { data: separable(data, width, height, amount, 'weighted', gaussianKernel(amount / 3, amount)) };
   const out = new ImageData(width, height);
   for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
     const i = (y * width + x) * 4;
     const radius = Math.hypot((x - width / 2) / (width / 2), (y - height / 2) / (height / 2));
-    const mix = strength * (effect === 'edgeblur' ? clamp((radius - .35) / .55, 0, 1) : 1);
-    for (let c = 0; c < 3; c++) out.data[i + c] = data[i + c] * (1 - mix) + filtered.data[i + c] * mix;
+    const mix = clamp((radius - .35) / .55, 0, 1);
+    for (let c = 0; c < 3; c++) out.data[i + c] = data[i + c] * (1 - mix) + blurred.data[i + c] * mix;
     out.data[i + 3] = data[i + 3];
   }
   return out;

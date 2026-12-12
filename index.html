@@ -21,7 +21,7 @@
     <div id="empty" class="empty">
       <span>✦</span>
       <h2>Make something wonderful</h2>
-      <p>Take a photo or open an image to get started.</p>
+      <p>Take a photo or open an image to get started. Your images stay on this device until you clear the browser cache or delete them in the info menu.</p>
       <div class="empty-actions">
         <button id="empty-camera">📷 Open camera</button>
         <button id="upload" class="quiet">🖼️ Open image</button>
@@ -31,7 +31,7 @@
     <canvas id="canvas" aria-label="Editable image"></canvas>
     <canvas id="mask-overlay" aria-hidden="true"></canvas>
     <video id="video" playsinline autoplay muted hidden></video>
-    <p id="status" role="status" aria-live="polite">Your images stay on this device.</p>
+    <p id="status" role="status" aria-live="polite"></p>
   </main>
 
   <nav aria-label="Editor tools">
@@ -47,11 +47,10 @@
       <div id="filter-menu" class="menu" hidden>
         <div class="chips">
           <button data-effect="brightness">Brightness</button><button data-effect="contrast">Contrast</button>
-          <button data-effect="gamma">Gamma</button><button data-effect="fisheye">Fisheye</button>
+          <button data-effect="gamma">Gamma</button><button data-effect="fisheye">Fisheye</button><button data-effect="edgeblur">Blur image borders</button>
           <button data-effect="mean">Mean</button><button data-effect="median">Median</button>
           <button data-effect="gaussian">Gaussian</button><button data-effect="min">Minimum</button>
           <button data-effect="max">Maximum</button><button data-effect="tophat">Top-hat</button>
-          <button data-effect="edgeblur">Blur edges</button>
         </div>
         <div id="controls" class="controls" hidden>
           <label><span id="amount-label">Strength</span>

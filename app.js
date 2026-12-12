@@ -1,5 +1,4 @@
 import { processImageGPU, warpImageGPU } from './gpu.js';
-import { POINTWISE } from './processing.js';
 import { clearModelCache, countSimilarObjects, inpaintImage, modelCacheBytes, prepareSegmenter, resetSegmenter, segmentImage, stylizeImage } from './ai.js';
 
 const $ = id => document.getElementById(id);
@@ -10,9 +9,17 @@ const MAX_SIDE = 1600, MAX_HISTORY = 20;
 const FILTERS = {
   brightness: { label: 'Brightness', min: -100, max: 100, value: 0 },
   contrast: { label: 'Contrast', min: -100, max: 100, value: 0 },
-  gamma: { label: 'Gamma', min: 20, max: 300, value: 100, format: v => (v / 100).toFixed(2) }
+  gamma: { label: 'Gamma', min: 20, max: 300, value: 100, format: v => (v / 100).toFixed(2) },
+  mean: { label: 'Radius', min: 0, max: 25, value: 2, format: v => `${v} px` },
+  median: { label: 'Radius', min: 0, max: 5, value: 2, format: v => `${v} px` },
+  gaussian: { label: 'Sigma', min: 0, max: 15, step: 0.5, value: 2, format: v => `${v.toFixed(1)} px` },
+  min: { label: 'Radius', min: 0, max: 25, value: 2, format: v => `${v} px` },
+  max: { label: 'Radius', min: 0, max: 25, value: 2, format: v => `${v} px` },
+  tophat: { label: 'Radius', min: 1, max: 25, value: 5, format: v => `${v} px` },
+  edgeblur: { label: 'Radius', min: 0, max: 25, value: 6, format: v => `${v} px` }
 };
-const STRENGTH = { label: 'Strength', min: 0, max: 100, value: 50 };
+// Fisheye: slider in percent, passed on as 0..1.
+const STRENGTH = { label: 'Strength', min: 0, max: 100, value: 50, scale: 0.01 };
 
 let hasImage = false, history = [], historyIndex = -1, original = null;
 let openMenu = null, stream = null, facingMode = 'environment', orientation = null, scene = null;
@@ -353,7 +360,7 @@ async function runPreview() {
     while (previewDirty && token === previewToken) {
       previewDirty = false;
       const effect = selectedEffect, value = sliderValue();
-      const result = await processImageGPU(currentState(), effect, POINTWISE.has(effect) ? value : value / 100);
+      const result = await processImageGPU(currentState(), effect, value * ((FILTERS[effect] || STRENGTH).scale ?? 1));
       if (token !== previewToken) break;
       ctx.putImageData(result, 0, 0);
       previewShown = true;
@@ -384,7 +391,7 @@ document.querySelectorAll('[data-effect]').forEach(button => button.onclick = ()
   selectedEffect = button.dataset.effect;
   document.querySelectorAll('[data-effect]').forEach(b => b.classList.toggle('selected', b === button));
   const config = FILTERS[selectedEffect] || STRENGTH, amount = $('amount');
-  amount.min = config.min; amount.max = config.max; amount.value = config.value;
+  amount.min = config.min; amount.max = config.max; amount.step = config.step ?? 1; amount.value = config.value;
   $('amount-label').textContent = config.label;
   showAmount();
   $('controls').hidden = false;
