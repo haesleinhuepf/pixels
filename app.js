@@ -1,14 +1,74 @@
 import { processImageGPU, warpImageGPU } from './gpu.js';
-import { inpaintImage, modelSize, prepareSegmenter, resetSegmenter, segmentImage, stylizeImage } from './ai.js';
+import { POINTWISE } from './processing.js';
+import { clearModelCache, inpaintImage, modelCacheBytes, prepareSegmenter, resetSegmenter, segmentImage, stylizeImage } from './ai.js';
 
 const $ = id => document.getElementById(id);
 const canvas = $('canvas'), ctx = canvas.getContext('2d', { willReadFrequently: true });
 const maskCanvas = $('mask-overlay'), maskCtx = maskCanvas.getContext('2d');
-const status = message => { $('status').textContent = message; };
-let hasImage = false, previous = null, stream = null, selectedEffect = null, warpMode = false;
-let orientation = null, scene = null, dragStart = null, aiMode = null, aiPoints = [], selectedMask = null;
-let segmentRequest = 0;
-const MAX_SIDE = 1600;
+const MAX_SIDE = 1600, MAX_HISTORY = 20;
+
+const FILTERS = {
+  brightness: { label: 'Brightness', min: -100, max: 100, value: 0 },
+  contrast: { label: 'Contrast', min: -100, max: 100, value: 0 },
+  gamma: { label: 'Gamma', min: 20, max: 300, value: 100, format: v => (v / 100).toFixed(2) }
+};
+const STRENGTH = { label: 'Strength', min: 0, max: 100, value: 50 };
+
+let hasImage = false, history = [], historyIndex = -1, original = null;
+let openMenu = null, stream = null, facingMode = 'environment', orientation = null, scene = null;
+let selectedEffect = null, previewJob = null, previewDirty = false, previewToken = 0, previewShown = false;
+let warpMode = false, dragStart = null, warpQueue = Promise.resolve();
+let aiMode = null, aiPoints = [], selectedMask = null, segmentRequest = 0;
+
+let statusTimer;
+function status(message) {
+  const element = $('status');
+  element.textContent = message;
+  element.classList.remove('faded');
+  clearTimeout(statusTimer);
+  // Progress messages (ending in an ellipsis) stay until replaced; others fade out.
+  if (!message.endsWith('…')) statusTimer = setTimeout(() => element.classList.add('faded'), 5000);
+}
+
+// ---------- Image state & history ----------
+
+const snapshot = () => ctx.getImageData(0, 0, canvas.width, canvas.height);
+const currentState = () => history[historyIndex];
+
+function draw(image) {
+  if (canvas.width !== image.width || canvas.height !== image.height) {
+    canvas.width = image.width; canvas.height = image.height;
+  }
+  ctx.putImageData(image, 0, 0);
+}
+
+function imageChanged() { clearSelection(); resetSegmenter(); }
+
+function updateHistoryButtons() {
+  $('undo').disabled = historyIndex <= 0;
+  $('redo').disabled = historyIndex >= history.length - 1;
+  $('reset').disabled = !hasImage || currentState() === original;
+}
+
+function pushState(image) {
+  history = history.slice(0, historyIndex + 1);
+  history.push(image);
+  if (history.length > MAX_HISTORY) history.shift();
+  historyIndex = history.length - 1;
+  draw(image);
+  imageChanged();
+  updateHistoryButtons();
+}
+
+function goTo(index) {
+  if (index < 0 || index >= history.length) return false;
+  closeFilter();
+  historyIndex = index;
+  draw(currentState());
+  imageChanged();
+  updateHistoryButtons();
+  return true;
+}
 
 function setImage(source, width, height) {
   const scale = Math.min(1, MAX_SIDE / Math.max(width, height));
@@ -16,14 +76,354 @@ function setImage(source, width, height) {
   canvas.height = Math.max(1, Math.round(height * scale));
   ctx.drawImage(source, 0, 0, canvas.width, canvas.height);
   hasImage = true;
-  clearSelection();
-  resetSegmenter();
+  original = snapshot();
+  history = [original]; historyIndex = 0;
+  imageChanged();
   $('empty').hidden = true;
   canvas.style.display = 'block';
   document.querySelectorAll('[data-needs-image]').forEach(button => { button.disabled = false; });
-  previous = null;
-  $('undo').disabled = true;
+  updateHistoryButtons();
 }
+
+function stateBlob() {
+  const image = currentState(), out = document.createElement('canvas');
+  out.width = image.width; out.height = image.height;
+  out.getContext('2d').putImageData(image, 0, 0);
+  return new Promise(resolve => out.toBlob(resolve, 'image/png'));
+}
+
+$('undo').onclick = () => { if (goTo(historyIndex - 1)) status('Undone.'); };
+$('redo').onclick = () => { if (goTo(historyIndex + 1)) status('Redone.'); };
+$('reset').onclick = () => {
+  if (!hasImage || currentState() === original) return;
+  closeFilter();
+  pushState(original);
+  status('Reset to the original image. Use undo to go back.');
+};
+window.addEventListener('keydown', event => {
+  if (!(event.ctrlKey || event.metaKey) || $('info').open) return;
+  const key = event.key.toLowerCase();
+  if (key === 'z' && !event.shiftKey) { event.preventDefault(); $('undo').click(); }
+  else if (key === 'y' || (key === 'z' && event.shiftKey)) { event.preventDefault(); $('redo').click(); }
+});
+
+// ---------- Menus ----------
+
+function leaveTools() {
+  closeFilter();
+  warpMode = false; dragStart = null; canvas.style.cursor = '';
+  aiMode = null;
+  stopCamera();
+}
+
+function setMenu(id) {
+  openMenu = id;
+  document.querySelectorAll('.menu').forEach(menu => { menu.hidden = menu.id !== id; });
+  document.querySelectorAll('.toolbar button').forEach(button => {
+    button.classList.toggle('active', (!!id && button.dataset.menu === id) || (button.id === 'tool-warp' && warpMode));
+  });
+}
+
+document.querySelectorAll('[data-needs-image]').forEach(button => { button.disabled = true; });
+document.querySelectorAll('[data-menu]').forEach(button => button.addEventListener('click', () => {
+  const id = button.dataset.menu, wasOpen = openMenu === id;
+  leaveTools();
+  setMenu(wasOpen ? null : id);
+  if (!wasOpen && id === 'camera-menu') startCamera();
+}));
+
+$('tool-warp').onclick = () => {
+  const wasActive = warpMode;
+  leaveTools();
+  if (!wasActive && hasImage) {
+    warpMode = true; canvas.style.cursor = 'crosshair';
+    status('Drag on the image to warp it. Tap Warp again to finish.');
+  }
+  setMenu(null);
+};
+
+$('download').onclick = async () => {
+  if (!hasImage) return;
+  const blob = await stateBlob();
+  if (!blob) return status('Could not encode the image.');
+  const url = URL.createObjectURL(blob), link = document.createElement('a');
+  link.href = url; link.download = 'warp-image.png'; link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  status('PNG downloaded.');
+};
+
+$('tool-info').onclick = () => { $('info').showModal(); updateStorageInfo(); };
+
+const formatMB = bytes => `${(bytes / 1048576).toFixed(1)} MB`;
+async function updateStorageInfo() {
+  $('storage-models').textContent = $('storage-pictures').textContent = '…';
+  try { $('storage-models').textContent = formatMB(await modelCacheBytes()); }
+  catch { $('storage-models').textContent = 'unknown'; }
+  try {
+    const images = await galleryRequest('readonly', store => store.getAll());
+    $('storage-pictures').textContent = formatMB(images.reduce((sum, image) => sum + (image.blob?.size || 0), 0));
+  } catch { $('storage-pictures').textContent = 'unknown'; }
+}
+$('delete-models').onclick = async () => {
+  if (!confirm('Delete all downloaded AI models? They will be downloaded again when needed.')) return;
+  try { await clearModelCache(); status('Cached AI models deleted.'); }
+  catch { status('Could not delete cached models.'); }
+  updateStorageInfo();
+};
+$('delete-pictures').onclick = async () => {
+  if (!confirm('Delete all pictures in your gallery? This cannot be undone.')) return;
+  try {
+    await galleryRequest('readwrite', store => store.clear());
+    $('gallery-items').replaceChildren(); $('gallery-list').hidden = true;
+    status('Gallery pictures deleted.');
+  } catch { status('Could not delete gallery pictures.'); }
+  updateStorageInfo();
+};
+
+// ---------- Opening images ----------
+
+async function loadFile(file) {
+  if (!file || !file.type.startsWith('image/')) return status('Please choose an image file.');
+  try {
+    const bitmap = await createImageBitmap(file);
+    leaveTools(); setMenu(null);
+    setImage(bitmap, bitmap.width, bitmap.height);
+    bitmap.close();
+    status('Image loaded. Choose a tool to start editing.');
+  } catch { status('Could not open this image. Try another image file.'); }
+}
+
+$('upload').onclick = $('camera-upload').onclick = () => $('file').click();
+$('file').onchange = event => { loadFile(event.target.files[0]); event.target.value = ''; };
+$('empty-camera').onclick = () => $('tool-camera').click();
+window.addEventListener('dragover', event => { event.preventDefault(); document.body.classList.add('dragging'); });
+window.addEventListener('dragleave', event => { if (!event.relatedTarget) document.body.classList.remove('dragging'); });
+window.addEventListener('drop', event => {
+  event.preventDefault(); document.body.classList.remove('dragging');
+  const file = event.dataTransfer?.files?.[0];
+  if (file) loadFile(file);
+});
+
+// ---------- Camera ----------
+
+async function openStream(deviceId) {
+  if (stream) stream.getTracks().forEach(track => track.stop());
+  stream = null;
+  const video = deviceId ? { deviceId: { exact: deviceId } } : { facingMode: { ideal: facingMode } };
+  stream = await navigator.mediaDevices.getUserMedia({ video, audio: false });
+  $('video').srcObject = stream;
+}
+
+async function startCamera() {
+  if (!navigator.mediaDevices?.getUserMedia) {
+    setMenu(null);
+    return status('Camera access requires HTTPS or localhost and a supported browser.');
+  }
+  try {
+    await openStream();
+    if (openMenu !== 'camera-menu') return stopCamera(); // closed while waiting for permission
+    $('video').hidden = false; $('empty').hidden = true;
+    canvas.style.display = 'none'; maskCanvas.style.display = 'none';
+    status('Camera ready. Take a photo, switch camera or add a scene.');
+  } catch { stopCamera(); setMenu(null); status('Camera unavailable or permission denied.'); }
+}
+
+function stopCamera() {
+  if (stream) stream.getTracks().forEach(track => track.stop());
+  stream = null; scene = null;
+  $('video').srcObject = null; $('video').hidden = true;
+  $('scene-start').hidden = false; $('scene-finish').hidden = true;
+  canvas.style.display = hasImage ? 'block' : 'none';
+  maskCanvas.style.display = hasImage && selectedMask ? 'block' : 'none';
+  $('empty').hidden = hasImage;
+}
+
+$('camera-switch').onclick = async () => {
+  if (!stream) return;
+  const current = stream.getVideoTracks()[0]?.getSettings() || {};
+  try {
+    if (current.facingMode) {
+      // Phones: toggle between front and back camera.
+      facingMode = current.facingMode === 'user' ? 'environment' : 'user';
+      await openStream();
+    } else {
+      // Desktops: cycle through the available cameras.
+      const cameras = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'videoinput' && d.deviceId);
+      if (cameras.length < 2) return status('No other camera found.');
+      const index = cameras.findIndex(camera => camera.deviceId === current.deviceId);
+      await openStream(cameras[(index + 1) % cameras.length].deviceId);
+    }
+    status('Camera switched.');
+  } catch {
+    try { await openStream(); status('Could not switch camera.'); }
+    catch { stopCamera(); setMenu(null); status('Camera unavailable.'); }
+  }
+};
+
+window.addEventListener('deviceorientation', event => {
+  if (event.alpha !== null && event.beta !== null) orientation = { alpha: event.alpha, beta: event.beta };
+});
+
+$('scene-start').onclick = async () => {
+  try {
+    if (typeof DeviceOrientationEvent !== 'undefined' && typeof DeviceOrientationEvent.requestPermission === 'function') {
+      if (await DeviceOrientationEvent.requestPermission() !== 'granted') throw new Error('denied');
+    }
+    orientation = null;
+    scene = [];
+    $('scene-start').hidden = true; $('scene-finish').hidden = false;
+    status('Scene started. Hold the phone upright, rotate slowly, and take overlapping photos.');
+  } catch { status('Motion permission denied; scene capture is unavailable.'); }
+};
+
+$('capture').onclick = () => {
+  const video = $('video');
+  if (!stream || !video.videoWidth || !video.videoHeight) return status('Camera is still starting. Try again.');
+  if (scene) {
+    if (!orientation) return status('Waiting for orientation data. Enable motion sensors and try again.');
+    if (scene.length >= 12) return status('Scene limit reached. Stitch these photos first.');
+    const frame = document.createElement('canvas');
+    const scale = Math.min(1, 800 / Math.max(video.videoWidth, video.videoHeight));
+    frame.width = Math.round(video.videoWidth * scale); frame.height = Math.round(video.videoHeight * scale);
+    frame.getContext('2d').drawImage(video, 0, 0, frame.width, frame.height);
+    scene.push({ frame, ...orientation });
+    status(`Captured ${scene.length} scene photo${scene.length === 1 ? '' : 's'}. Rotate and capture an overlapping photo.`);
+  } else {
+    setImage(video, video.videoWidth, video.videoHeight);
+    stopCamera(); setMenu(null);
+    status('Photo captured.');
+  }
+};
+
+$('scene-finish').onclick = () => {
+  if (!scene || scene.length < 2) return status('Capture at least two overlapping photos first.');
+  const first = scene[0], w = first.frame.width, h = first.frame.height;
+  const positions = scene.map(item => ({
+    x: -(((item.alpha - first.alpha + 540) % 360) - 180) * w / 60,
+    y: (item.beta - first.beta) * h / 45
+  }));
+  const minX = Math.min(...positions.map(p => p.x)), minY = Math.min(...positions.map(p => p.y));
+  const maxX = Math.max(...positions.map(p => p.x + w)), maxY = Math.max(...positions.map(p => p.y + h));
+  const scale = Math.min(1, MAX_SIDE / Math.max(maxX - minX, maxY - minY));
+  const result = document.createElement('canvas');
+  result.width = Math.max(1, Math.ceil((maxX - minX) * scale));
+  result.height = Math.max(1, Math.ceil((maxY - minY) * scale));
+  const out = result.getContext('2d');
+  scene.forEach((item, i) => {
+    out.drawImage(item.frame, (positions[i].x - minX) * scale, (positions[i].y - minY) * scale, w * scale, h * scale);
+  });
+  setImage(result, result.width, result.height);
+  stopCamera(); setMenu(null);
+  status('Scene stitched approximately from orientation. Alignment depends on your device and camera lens.');
+};
+
+// ---------- Filters (live preview) ----------
+
+const sliderValue = () => Number($('amount').value);
+function showAmount() {
+  const config = FILTERS[selectedEffect] || STRENGTH;
+  $('amount-value').textContent = config.format ? config.format(sliderValue()) : sliderValue();
+}
+
+function requestPreview() {
+  previewDirty = true;
+  if (!previewJob) previewJob = runPreview();
+}
+
+async function runPreview() {
+  const token = previewToken;
+  try {
+    while (previewDirty && token === previewToken) {
+      previewDirty = false;
+      const effect = selectedEffect, value = sliderValue();
+      const result = await processImageGPU(currentState(), effect, POINTWISE.has(effect) ? value : value / 100);
+      if (token !== previewToken) break;
+      ctx.putImageData(result, 0, 0);
+      previewShown = true;
+    }
+  } catch { status('Image processing failed.'); }
+  finally {
+    previewJob = null;
+    if (previewDirty && selectedEffect) requestPreview(); // a newer filter was chosen meanwhile
+  }
+}
+
+function discardPreview() {
+  previewToken++; previewDirty = false;
+  if (previewShown && hasImage) draw(currentState());
+  previewShown = false;
+}
+
+function closeFilter() {
+  discardPreview();
+  selectedEffect = null;
+  $('controls').hidden = true;
+  document.querySelectorAll('[data-effect]').forEach(button => button.classList.remove('selected'));
+}
+
+document.querySelectorAll('[data-effect]').forEach(button => button.onclick = () => {
+  if (!hasImage) return;
+  discardPreview();
+  selectedEffect = button.dataset.effect;
+  document.querySelectorAll('[data-effect]').forEach(b => b.classList.toggle('selected', b === button));
+  const config = FILTERS[selectedEffect] || STRENGTH, amount = $('amount');
+  amount.min = config.min; amount.max = config.max; amount.value = config.value;
+  $('amount-label').textContent = config.label;
+  showAmount();
+  $('controls').hidden = false;
+  requestPreview();
+  status(`${button.textContent}: move the slider, then Apply.`);
+});
+$('amount').oninput = () => { showAmount(); if (selectedEffect) requestPreview(); };
+
+$('apply').onclick = async () => {
+  if (!selectedEffect) return;
+  const token = previewToken;
+  status('Applying…');
+  while (previewJob) await previewJob;
+  if (token !== previewToken) return;
+  if (previewShown) { previewShown = false; pushState(snapshot()); }
+  closeFilter(); setMenu(null);
+  status('Filter applied.');
+};
+$('cancel').onclick = () => { closeFilter(); status('Filter discarded.'); };
+
+// ---------- Warp & canvas pointer input ----------
+
+function point(event) {
+  // The canvas is scaled with object-fit: contain, so account for letterboxing.
+  const rect = canvas.getBoundingClientRect();
+  const scale = Math.min(rect.width / canvas.width, rect.height / canvas.height);
+  const offsetX = (rect.width - canvas.width * scale) / 2, offsetY = (rect.height - canvas.height * scale) / 2;
+  return { x: (event.clientX - rect.left - offsetX) / scale, y: (event.clientY - rect.top - offsetY) / scale };
+}
+const insideImage = p => p.x >= 0 && p.y >= 0 && p.x < canvas.width && p.y < canvas.height;
+
+canvas.addEventListener('pointerdown', event => {
+  if (aiMode !== null) {
+    const p = point(event);
+    if (!insideImage(p)) return;
+    aiPoints.push({ ...p, label: aiMode });
+    updateSegmentation();
+    return;
+  }
+  if (!warpMode) return;
+  dragStart = point(event); canvas.setPointerCapture(event.pointerId);
+});
+canvas.addEventListener('pointerup', event => {
+  if (!warpMode || !dragStart) return;
+  const start = dragStart, end = point(event);
+  dragStart = null;
+  if (Math.hypot(end.x - start.x, end.y - start.y) <= 1) return;
+  // Queue warps so quick successive drags build on each other.
+  warpQueue = warpQueue.then(async () => {
+    const result = await warpImageGPU(currentState(), start, end, Math.max(canvas.width, canvas.height) * .2);
+    pushState(result);
+  }).catch(() => status('Image warping failed.'));
+});
+canvas.addEventListener('pointercancel', () => { dragStart = null; });
+
+// ---------- AI ----------
 
 function clearSelection() {
   segmentRequest++;
@@ -55,218 +455,49 @@ async function updateSegmentation() {
     const mask = await segmentImage(canvas, aiPoints);
     if (request !== segmentRequest) return;
     showMask(mask);
-    status(`Object selected (score ${Number(mask.score).toFixed(2)}). Add more positive or negative points to refine it.`);
+    status(`Object selected (score ${Number(mask.score).toFixed(2)}). Add more points to refine it.`);
   } catch (error) { status(error.message || 'Segmentation failed.'); }
 }
 
-function remember() {
-  previous = ctx.getImageData(0, 0, canvas.width, canvas.height);
-  $('undo').disabled = false;
-}
-
-function stopCamera() {
-  if (stream) stream.getTracks().forEach(track => track.stop());
-  stream = null; scene = null;
-  $('video').srcObject = null; $('video').hidden = true;
-  $('camera-controls').hidden = true;
-  $('scene-start').hidden = false; $('scene-finish').hidden = true;
-  canvas.style.display = hasImage ? 'block' : 'none';
-  $('empty').hidden = hasImage;
-}
-
-function resetTools() {
-  warpMode = false; dragStart = null; selectedEffect = null; aiMode = null;
-  $('controls').hidden = true;
-  canvas.style.cursor = '';
-}
-
-document.querySelectorAll('[data-needs-image]').forEach(button => { button.disabled = true; });
-document.querySelectorAll('[data-menu]').forEach(button => button.addEventListener('click', () => {
-  const target = $(button.dataset.menu), wasHidden = target.hidden;
-  document.querySelectorAll('.menu').forEach(menu => { menu.hidden = true; });
-  target.hidden = !wasHidden;
-  $('gallery-list').hidden = true;
-  aiMode = null;
-}));
-
-$('upload').onclick = () => $('file').click();
-$('file').onchange = async event => {
-  const file = event.target.files[0];
-  if (!file) return;
-  try {
-    const bitmap = await createImageBitmap(file);
-    stopCamera(); resetTools();
-    setImage(bitmap, bitmap.width, bitmap.height);
-    bitmap.close();
-    status('Image loaded. Choose a tool to start editing.');
-  } catch { status('Could not open this image. Try another image file.'); }
-  event.target.value = '';
-};
-
-$('camera').onclick = async () => {
-  if (!navigator.mediaDevices?.getUserMedia) return status('Camera access requires HTTPS or localhost and a supported browser.');
-  try {
-    stopCamera(); resetTools();
-    stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' }, audio: false });
-    $('video').srcObject = stream;
-    $('video').hidden = false; $('empty').hidden = true; canvas.style.display = 'none';
-    $('camera-controls').hidden = false;
-    status('Camera ready. Take a photo or start a scene.');
-  } catch { stopCamera(); status('Camera unavailable or permission denied.'); }
-};
-$('camera-close').onclick = () => { stopCamera(); status('Camera closed.'); };
-window.addEventListener('deviceorientation', event => {
-  if (event.alpha !== null && event.beta !== null) orientation = { alpha: event.alpha, beta: event.beta };
-});
-
-$('scene-start').onclick = async () => {
-  try {
-    if (typeof DeviceOrientationEvent !== 'undefined' && typeof DeviceOrientationEvent.requestPermission === 'function') {
-      if (await DeviceOrientationEvent.requestPermission() !== 'granted') throw new Error('denied');
-    }
-    orientation = null;
-    scene = [];
-    $('scene-start').hidden = true; $('scene-finish').hidden = false;
-    status('Scene started. Hold the phone upright, rotate slowly, and take overlapping photos.');
-  } catch { status('Motion permission denied; scene capture is unavailable.'); }
-};
-
-$('capture').onclick = () => {
-  const video = $('video');
-  if (!video.videoWidth || !video.videoHeight) return status('Camera is still starting. Try again.');
-  if (scene) {
-    if (!orientation) return status('Waiting for orientation data. Enable motion sensors and try again.');
-    if (scene.length >= 12) return status('Scene limit reached. Stitch these photos first.');
-    const frame = document.createElement('canvas');
-    const scale = Math.min(1, 800 / Math.max(video.videoWidth, video.videoHeight));
-    frame.width = Math.round(video.videoWidth * scale); frame.height = Math.round(video.videoHeight * scale);
-    frame.getContext('2d').drawImage(video, 0, 0, frame.width, frame.height);
-    scene.push({ frame, ...orientation });
-    status(`Captured ${scene.length} scene photo${scene.length === 1 ? '' : 's'}. Rotate and capture an overlapping photo.`);
-  } else {
-    setImage(video, video.videoWidth, video.videoHeight);
-    stopCamera();
-    status('Photo captured.');
-  }
-};
-
-$('scene-finish').onclick = () => {
-  if (!scene || scene.length < 2) return status('Capture at least two overlapping photos first.');
-  const first = scene[0], w = first.frame.width, h = first.frame.height;
-  const positions = scene.map(item => ({
-    x: -(((item.alpha - first.alpha + 540) % 360) - 180) * w / 60,
-    y: (item.beta - first.beta) * h / 45
-  }));
-  const minX = Math.min(...positions.map(p => p.x)), minY = Math.min(...positions.map(p => p.y));
-  const maxX = Math.max(...positions.map(p => p.x + w)), maxY = Math.max(...positions.map(p => p.y + h));
-  const scale = Math.min(1, MAX_SIDE / Math.max(maxX - minX, maxY - minY));
-  const result = document.createElement('canvas');
-  result.width = Math.max(1, Math.ceil((maxX - minX) * scale));
-  result.height = Math.max(1, Math.ceil((maxY - minY) * scale));
-  const out = result.getContext('2d');
-  scene.forEach((item, i) => {
-    out.drawImage(item.frame, (positions[i].x - minX) * scale, (positions[i].y - minY) * scale, w * scale, h * scale);
-  });
-  setImage(result, result.width, result.height);
-  stopCamera();
-  status('Scene stitched approximately from orientation. Alignment depends on your device and camera lens.');
-};
-
-document.querySelectorAll('[data-effect]').forEach(button => button.onclick = () => {
-  if (!hasImage) return;
-  stopCamera(); resetTools(); selectedEffect = button.dataset.effect;
-  $('controls').hidden = false;
-  status(`Adjust strength and apply ${button.textContent.toLowerCase()}.`);
-});
-$('apply').onclick = () => {
-  if (!selectedEffect || !hasImage) return;
-  remember();
-  status('Processing image…');
-  processImageGPU(previous, selectedEffect, Number($('amount').value) / 100).then(result => {
-    ctx.putImageData(result, 0, 0);
-    clearSelection(); resetSegmenter(); resetTools(); status('Effect applied.');
-  }).catch(() => status('Image processing failed.'));
-};
-$('cancel').onclick = () => { resetTools(); status('Edit cancelled.'); };
-$('undo').onclick = () => {
-  if (!previous) return;
-  ctx.putImageData(previous, 0, 0); previous = null; $('undo').disabled = true;
-  status('Last edit undone.');
-};
-$('warp').onclick = () => {
-  if (!hasImage) return;
-  stopCamera(); resetTools(); warpMode = true; canvas.style.cursor = 'crosshair';
-  status('Drag on the image to warp it. Select another tool to finish.');
-};
-function point(event) {
-  const rect = canvas.getBoundingClientRect();
-  return { x: (event.clientX - rect.left) * canvas.width / rect.width, y: (event.clientY - rect.top) * canvas.height / rect.height };
-}
-canvas.addEventListener('pointerdown', event => {
-  if (aiMode !== null) {
-    const p = point(event);
-    aiPoints.push({ ...p, label: aiMode });
-    updateSegmentation();
-    return;
-  }
-  if (!warpMode) return;
-  dragStart = point(event); canvas.setPointerCapture(event.pointerId);
-});
-canvas.addEventListener('pointerup', event => {
-  if (!warpMode || !dragStart) return;
-  const end = point(event);
-  if (Math.hypot(end.x - dragStart.x, end.y - dragStart.y) > 1) {
-    remember();
-    warpImageGPU(previous, dragStart, end, Math.max(canvas.width, canvas.height) * .2).then(result => {
-      ctx.putImageData(result, 0, 0);
-      clearSelection(); resetSegmenter();
-      status('Warp applied.');
-    }).catch(() => status('Image warping failed.'));
-  }
-  dragStart = null;
-});
-canvas.addEventListener('pointercancel', () => { dragStart = null; });
-
 $('sam-load').onclick = async () => {
-  if (!confirm('Load the SlimSAM segmentation model (~20 MB) from Hugging Face? It runs on this device and is cached by your browser.')) return;
-  resetTools(); clearSelection();
+  if (!hasImage) return;
+  aiMode = null; clearSelection();
   try {
     await prepareSegmenter(canvas, status);
     $('sam-positive').disabled = false; $('sam-negative').disabled = false;
     aiMode = 1;
-    status('SAM ready. Tap the object to select it; tap Exclude point and tap background to refine.');
+    status('SAM ready. Tap the object to select it; use Exclude point to tap background.');
   } catch (error) { status(error.message || 'Could not load the SAM model.'); }
 };
-$('sam-positive').onclick = () => {
-  aiMode = 1; status('Tap the object to add a positive point.');
-};
-$('sam-negative').onclick = () => {
-  aiMode = 0; status('Tap the background to add an exclusion point.');
-};
+$('sam-positive').onclick = () => { aiMode = 1; status('Tap the object to add a positive point.'); };
+$('sam-negative').onclick = () => { aiMode = 0; status('Tap the background to add an exclusion point.'); };
 $('sam-clear').onclick = () => {
-  segmentRequest++; clearSelection(); aiMode = 1;
-  status('Selection cleared. Tap Add object point and start again.');
+  const ready = !$('sam-positive').disabled;
+  clearSelection();
+  $('sam-positive').disabled = !ready; $('sam-negative').disabled = !ready;
+  aiMode = ready ? 1 : null;
+  status('Selection cleared. Tap the object to start again.');
 };
 $('inpaint').onclick = async () => {
   if (!selectedMask) return status('Select an object with SAM first.');
-  if (!confirm(`Download or use the MI-GAN inpainting model (~${modelSize('migan')} MB)? The image is processed locally.`)) return;
   try {
-    remember();
-    const result = await inpaintImage(previous, selectedMask, status);
-    ctx.putImageData(result, 0, 0);
-    clearSelection(); resetSegmenter(); resetTools(); status('Selected object removed with local AI inpainting.');
-  } catch (error) { previous = null; $('undo').disabled = true; status(error.message || 'Inpainting failed.'); }
+    const result = await inpaintImage(currentState(), selectedMask, status);
+    aiMode = null;
+    pushState(result);
+    status('Selected object removed with local AI inpainting.');
+  } catch (error) { status(error.message || 'Inpainting failed.'); }
 };
 $('stylize').onclick = async () => {
-  const style = $('style-choice').value;
-  if (!confirm(`Download or use the ${$('style-choice').selectedOptions[0].textContent} style model (~${modelSize(style)} MB)? The image is processed locally at reduced resolution.`)) return;
+  if (!hasImage) return;
   try {
-    remember();
-    const result = await stylizeImage(canvas, style, status);
-    ctx.putImageData(result, 0, 0);
-    clearSelection(); resetSegmenter(); resetTools(); status('Neural style applied.');
-  } catch (error) { previous = null; $('undo').disabled = true; status(error.message || 'Style transfer failed.'); }
+    const result = await stylizeImage(canvas, $('style-choice').value, status);
+    aiMode = null;
+    pushState(result);
+    status('Neural style applied.');
+  } catch (error) { status(error.message || 'Style transfer failed.'); }
 };
+
+// ---------- Gallery ----------
 
 function database() {
   return new Promise((resolve, reject) => {
@@ -288,18 +519,20 @@ async function galleryRequest(mode, action) {
 }
 $('save-gallery').onclick = async () => {
   if (!hasImage) return status('Open an image first.');
-  const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
+  const blob = await stateBlob();
   if (!blob) return status('Could not encode the image.');
   try {
     await galleryRequest('readwrite', store => store.add({ blob, date: new Date().toLocaleString() }));
+    setMenu(null);
     status('Saved to your local gallery.');
   } catch { status('Could not save to gallery. Check browser storage permissions and space.'); }
 };
+$('gallery-close').onclick = () => { $('gallery-list').hidden = true; };
 $('show-gallery').onclick = async () => {
-  const list = $('gallery-list');
+  const list = $('gallery-items');
   try {
     const images = await galleryRequest('readonly', store => store.getAll());
-    list.replaceChildren(); list.hidden = false;
+    list.replaceChildren(); $('gallery-list').hidden = false; setMenu(null);
     if (!images.length) { list.textContent = 'Your gallery is empty.'; return; }
     for (const image of images.reverse()) {
       const card = document.createElement('article'), preview = document.createElement('img');
@@ -310,8 +543,8 @@ $('show-gallery').onclick = async () => {
       open.onclick = async () => {
         try {
           const bitmap = await createImageBitmap(image.blob);
-          stopCamera(); resetTools(); setImage(bitmap, bitmap.width, bitmap.height); bitmap.close();
-          list.hidden = true; status('Gallery image opened.');
+          leaveTools(); setImage(bitmap, bitmap.width, bitmap.height); bitmap.close();
+          $('gallery-list').hidden = true; status('Gallery image opened.');
         } catch { status('Could not open this gallery image.'); }
       };
       const remove = document.createElement('button'); remove.textContent = 'Delete'; remove.className = 'quiet';
@@ -323,13 +556,7 @@ $('show-gallery').onclick = async () => {
     }
   } catch { status('Could not open the gallery. Check browser storage permissions.'); }
 };
-$('download').onclick = () => {
-  if (!hasImage) return;
-  canvas.toBlob(blob => {
-    if (!blob) return status('Could not encode the image.');
-    const url = URL.createObjectURL(blob), link = document.createElement('a');
-    link.href = url; link.download = 'warp-image.png'; link.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-  }, 'image/png');
-};
+
 window.addEventListener('pagehide', stopCamera);
+updateHistoryButtons();
+status('Your images stay on this device.');

@@ -1,4 +1,4 @@
-import { processImage, warpImage } from './processing.js';
+import { POINTWISE, adjustImage, processImage, warpImage } from './processing.js';
 
 const shader = `
 struct Params { width: u32, height: u32, effect: u32, padding: u32, strength: f32, start_x: f32, start_y: f32, delta_x: f32, delta_y: f32, radius: f32 }
@@ -94,7 +94,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 `;
 
-let devicePromise;
+let devicePromise, pipelinePromise;
 const effects = { mean: 0, median: 1, gaussian: 2, min: 3, max: 4, tophat: 5, edgeblur: 6, fisheye: 7, warp: 8 };
 
 async function getDevice() {
@@ -121,8 +121,12 @@ async function run(image, effect, strength, start = { x: 0, y: 0 }, end = start,
   try {
     device.queue.writeBuffer(input, 0, new Uint32Array(image.data.buffer, image.data.byteOffset, count));
     device.queue.writeBuffer(uniform, 0, params);
-    const module = device.createShaderModule({ code: shader });
-    const pipeline = await device.createComputePipelineAsync({ layout: 'auto', compute: { module, entryPoint: 'main' } });
+    if (!pipelinePromise) {
+      const module = device.createShaderModule({ code: shader });
+      pipelinePromise = device.createComputePipelineAsync({ layout: 'auto', compute: { module, entryPoint: 'main' } })
+        .catch(error => { pipelinePromise = null; throw error; });
+    }
+    const pipeline = await pipelinePromise;
     const bindGroup = device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [
       { binding: 0, resource: { buffer: input } }, { binding: 1, resource: { buffer: output } }, { binding: 2, resource: { buffer: uniform } }
     ] });
@@ -138,7 +142,9 @@ async function run(image, effect, strength, start = { x: 0, y: 0 }, end = start,
   } finally { input.destroy(); output.destroy(); readback.destroy(); uniform.destroy(); }
 }
 
+// strength: 0..1 for neighbourhood filters and fisheye; raw slider value for pointwise adjustments.
 export async function processImageGPU(image, effect, strength) {
+  if (POINTWISE.has(effect)) return adjustImage(image, effect, strength);
   try { const result = await run(image, effect, strength); if (result) return result; } catch { /* use CPU fallback */ }
   return processImage(image, effect, strength);
 }

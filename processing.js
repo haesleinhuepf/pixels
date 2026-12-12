@@ -35,6 +35,23 @@ function sample(image, x, y, out, index) {
   }
 }
 
+export const POINTWISE = new Set(['brightness', 'contrast', 'gamma']);
+
+// value: brightness/contrast in -100..100, gamma in percent (100 = neutral).
+export function adjustImage(image, effect, value) {
+  const lut = new Uint8ClampedArray(256);
+  for (let v = 0; v < 256; v++) {
+    if (effect === 'brightness') lut[v] = v + value * 1.28;
+    else if (effect === 'contrast') lut[v] = (v - 128) * ((value + 100) / 100) ** 2 + 128;
+    else lut[v] = 255 * (v / 255) ** (100 / Math.max(1, value));
+  }
+  const src = image.data, out = new Uint8ClampedArray(src.length);
+  for (let i = 0; i < src.length; i += 4) {
+    out[i] = lut[src[i]]; out[i + 1] = lut[src[i + 1]]; out[i + 2] = lut[src[i + 2]]; out[i + 3] = src[i + 3];
+  }
+  return new ImageData(out, image.width, image.height);
+}
+
 export function processImage(image, effect, strength) {
   const { width, height, data } = image;
   if (effect === 'fisheye') {

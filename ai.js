@@ -1,8 +1,8 @@
 const MODELS = {
-  migan: {
-    url: 'https://huggingface.co/andraniksargsyan/migan/resolve/406830d0fa60666da0071c342ad2fbc8f30c5c64/migan_pipeline_v2.onnx',
-    bytes: 28079181,
-    sha256: '6f1f3530a1a2324b19752018ce756088b07973cda8d7d890034ace5c8a48c40b'
+  lama: {
+    url: 'https://huggingface.co/Carve/LaMa-ONNX/resolve/c3c0c9e468934d62e79c329e35d82dd09ff8c444/lama_fp32.onnx',
+    bytes: 208044816,
+    sha256: '1faef5301d78db7dda502fe59966957ec4b79dd64e16f03ed96913c7a4eb68d6'
   },
   candy: {
     url: 'https://media.githubusercontent.com/media/onnx/models/c5cae0f1942c8d7727372c7b1f6b485aa39e4421/validated/vision/style_transfer/fast_neural_style/model/candy-9.onnx',
@@ -27,15 +27,26 @@ const MODELS = {
 };
 
 const MODEL_CACHE = 'warp-models-v1';
-const TRANSFORMERS_URL = 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.5.0';
+const SAM_MODEL_ID = 'onnx-community/sam2.1-hiera-tiny-ONNX';
 const ORT_SCRIPT = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/ort.webgpu.min.js';
 const ORT_WASM = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/';
+const TRANSFORMERS_DIST = 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.8.1/dist/';
+const RUNTIME_CACHE = 'warp-runtime-v1';
 let samModel, samProcessor, samImage, samEmbeddings, samTypes;
 let ortPromise, activeSession, activeSessionId, activeProvider;
 
+let cachePruned = false;
 async function openModelCache() {
   if (!globalThis.caches) return null;
-  try { return await caches.open(MODEL_CACHE); } catch { return null; }
+  try {
+    const cache = await caches.open(MODEL_CACHE);
+    if (!cachePruned) {
+      cachePruned = true;
+      const known = new Set(Object.values(MODELS).map(model => model.url));
+      for (const request of await cache.keys()) if (!known.has(request.url)) await cache.delete(request);
+    }
+    return cache;
+  } catch { return null; }
 }
 
 async function getModel(id, onProgress = () => {}) {
@@ -82,15 +93,39 @@ async function validModel(id, buffer) {
   return actual === model.sha256;
 }
 
+// Runtime files (JavaScript and WebAssembly) are kept in Cache Storage so they
+// count towards the storage shown in the info dialog and can be deleted there.
+// They are served to the runtimes as blob URLs.
+async function cachedRuntimeUrl(url, type) {
+  try {
+    const cache = globalThis.caches ? await caches.open(RUNTIME_CACHE) : null;
+    let response = await cache?.match(url);
+    if (!response) {
+      response = await fetch(url);
+      if (!response.ok) throw new Error(`Could not download ${url} (${response.status}).`);
+      if (cache) await cache.put(url, response.clone());
+    }
+    return URL.createObjectURL(new Blob([await response.arrayBuffer()], { type }));
+  } catch (error) {
+    console.warn('Runtime file not cached, loading it directly:', error);
+    return url;
+  }
+}
+const runtimeWasmPaths = async base => ({
+  mjs: await cachedRuntimeUrl(`${base}ort-wasm-simd-threaded.jsep.mjs`, 'text/javascript'),
+  wasm: await cachedRuntimeUrl(`${base}ort-wasm-simd-threaded.jsep.wasm`, 'application/wasm')
+});
+
 async function loadOrt() {
   if (globalThis.ort) return globalThis.ort;
   if (!ortPromise) {
-    ortPromise = new Promise((resolve, reject) => {
+    ortPromise = new Promise(async (resolve, reject) => {
+      const [src, wasmPaths] = await Promise.all([cachedRuntimeUrl(ORT_SCRIPT, 'text/javascript'), runtimeWasmPaths(ORT_WASM)]);
       const script = document.createElement('script');
-      script.src = ORT_SCRIPT;
+      script.src = src;
       script.onload = () => {
         if (!globalThis.ort) return reject(new Error('ONNX Runtime did not initialize.'));
-        globalThis.ort.env.wasm.wasmPaths = ORT_WASM;
+        globalThis.ort.env.wasm.wasmPaths = wasmPaths;
         globalThis.ort.env.wasm.numThreads = 1;
         resolve(globalThis.ort);
       };
@@ -132,16 +167,22 @@ async function runModel(id, feeds, onProgress) {
 }
 
 export async function prepareSegmenter(canvas, onProgress = () => {}) {
-  onProgress('Loading the browser AI runtime and SlimSAM model (~20 MB)…');
-  const transformers = samTypes || await import(TRANSFORMERS_URL);
-  samTypes = transformers;
+  onProgress('Loading the browser AI runtime and SAM 2.1 tiny model (~80 MB)…');
+  if (!samTypes) {
+    const [moduleUrl, wasmPaths] = await Promise.all([
+      cachedRuntimeUrl(`${TRANSFORMERS_DIST}transformers.min.js`, 'text/javascript'), runtimeWasmPaths(TRANSFORMERS_DIST)]);
+    const loaded = await import(moduleUrl);
+    if (loaded.env?.backends?.onnx?.wasm) loaded.env.backends.onnx.wasm.wasmPaths = wasmPaths;
+    samTypes = loaded;
+  }
+  const transformers = samTypes;
   if (!samModel) {
     try {
-      samModel = await transformers.SamModel.from_pretrained('Xenova/slimsam-77-uniform', { dtype: 'fp16', device: 'webgpu' });
+      samModel = await transformers.Sam2Model.from_pretrained(SAM_MODEL_ID, { dtype: 'fp16', device: 'webgpu' });
     } catch {
-      samModel = await transformers.SamModel.from_pretrained('Xenova/slimsam-77-uniform', { dtype: 'fp32', device: 'wasm' });
+      samModel = await transformers.Sam2Model.from_pretrained(SAM_MODEL_ID, { dtype: 'fp32', device: 'wasm' });
     }
-    samProcessor = await transformers.AutoProcessor.from_pretrained('Xenova/slimsam-77-uniform');
+    samProcessor = await transformers.AutoProcessor.from_pretrained(SAM_MODEL_ID);
   }
   const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
   if (!blob) throw new Error('Could not prepare image for segmentation.');
@@ -182,26 +223,102 @@ export function resetSegmenter() {
   samImage = null; samEmbeddings = null;
 }
 
+const LAMA_SIZE = 512;
+
+// Grow a binary mask by `radius` pixels (separable square max filter) so object edges are fully covered.
+function dilateMask(mask, width, height, radius) {
+  const rows = new Uint8Array(mask.length), out = new Uint8Array(mask.length);
+  for (let y = 0; y < height; y++) {
+    const row = y * width;
+    for (let x = 0, run = -Infinity; x < width; x++) if (mask[row + x]) run = x;
+      else if (x - run <= radius) rows[row + x] = 1;
+    for (let x = width - 1, run = Infinity; x >= 0; x--) if (mask[row + x]) { run = x; rows[row + x] = 1; }
+      else if (run - x <= radius) rows[row + x] = 1;
+  }
+  for (let x = 0; x < width; x++) {
+    for (let y = 0, run = -Infinity; y < height; y++) if (rows[y * width + x]) run = y;
+      else if (y - run <= radius) out[y * width + x] = 1;
+    for (let y = height - 1, run = Infinity; y >= 0; y--) if (rows[y * width + x]) { run = y; out[y * width + x] = 1; }
+      else if (run - y <= radius) out[y * width + x] = 1;
+  }
+  return out;
+}
+
+// Square-ish region around the mask with surrounding context, clamped to the image.
+function inpaintRegion(mask, width, height) {
+  let x0 = width, y0 = height, x1 = -1, y1 = -1;
+  for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) if (mask[y * width + x]) {
+    if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
+  }
+  const side = Math.max(LAMA_SIZE, Math.round(Math.max(x1 - x0 + 1, y1 - y0 + 1) * 2));
+  const w = Math.min(width, side), h = Math.min(height, side);
+  const clampStart = (center, size, limit) => Math.min(Math.max(0, Math.round(center - size / 2)), limit - size);
+  return { x: clampStart((x0 + x1 + 1) / 2, w, width), y: clampStart((y0 + y1 + 1) / 2, h, height), w, h };
+}
+
 export async function inpaintImage(imageData, mask, onProgress = () => {}) {
-  onProgress('Preparing the local inpainting runtime…');
-  const { ort, session } = await sessionFor('migan', progress => onProgress(`Downloading MI-GAN inpainting model: ${Math.round(progress * 100)}%`));
   const { width, height, data } = imageData, count = width * height;
   if (!mask || mask.length !== count || !mask.some(value => value)) throw new Error('Segment an object before removing it.');
-  const rgb = new Uint8Array(count * 3), modelMask = new Uint8Array(count);
-  for (let i = 0; i < count; i++) {
-    rgb[i] = data[i * 4]; rgb[count + i] = data[i * 4 + 1]; rgb[2 * count + i] = data[i * 4 + 2];
-    modelMask[i] = mask[i] ? 0 : 255;
+  onProgress('Preparing the local inpainting runtime…');
+  const download = progress => onProgress(`Downloading LaMa inpainting model: ${Math.round(progress * 100)}%`);
+  const { ort, session } = await sessionFor('lama', download);
+
+  // Work on a crop around the object so detail is preserved in large images, then resample it to the model's 512×512 input.
+  const region0 = inpaintRegion(mask, width, height);
+  const radius = Math.max(3, Math.round(Math.max(region0.w, region0.h) / LAMA_SIZE * 6));
+  const hole = dilateMask(mask, width, height, radius);
+  const region = inpaintRegion(hole, width, height);
+  const source = document.createElement('canvas');
+  source.width = width; source.height = height;
+  source.getContext('2d').putImageData(imageData, 0, 0);
+  const holeImage = new ImageData(width, height);
+  for (let i = 0; i < count; i++) if (hole[i]) holeImage.data.fill(255, i * 4, i * 4 + 4);
+  const holeCanvas = document.createElement('canvas');
+  holeCanvas.width = width; holeCanvas.height = height;
+  holeCanvas.getContext('2d').putImageData(holeImage, 0, 0);
+
+  const model = document.createElement('canvas');
+  model.width = model.height = LAMA_SIZE;
+  const context = model.getContext('2d', { willReadFrequently: true });
+  context.imageSmoothingQuality = 'high';
+  context.drawImage(source, region.x, region.y, region.w, region.h, 0, 0, LAMA_SIZE, LAMA_SIZE);
+  const crop = context.getImageData(0, 0, LAMA_SIZE, LAMA_SIZE).data;
+  context.clearRect(0, 0, LAMA_SIZE, LAMA_SIZE);
+  context.drawImage(holeCanvas, region.x, region.y, region.w, region.h, 0, 0, LAMA_SIZE, LAMA_SIZE);
+  const cropHole = context.getImageData(0, 0, LAMA_SIZE, LAMA_SIZE).data;
+
+  const size = LAMA_SIZE * LAMA_SIZE, image = new Float32Array(size * 3), modelMask = new Float32Array(size);
+  for (let i = 0; i < size; i++) {
+    image[i] = crop[i * 4] / 255; image[size + i] = crop[i * 4 + 1] / 255; image[2 * size + i] = crop[i * 4 + 2] / 255;
+    modelMask[i] = cropHole[i * 4 + 3] > 0 ? 1 : 0;
   }
-  onProgress('Inpainting selected area locally…');
-  const result = await runModel('migan', {
-    image: new ort.Tensor('uint8', rgb, [1, 3, height, width]),
-    mask: new ort.Tensor('uint8', modelMask, [1, 1, height, width])
-  }, progress => onProgress(`Downloading MI-GAN inpainting model: ${Math.round(progress * 100)}%`));
+  onProgress('Inpainting selected area locally with LaMa…');
+  const result = await runModel('lama', {
+    image: new ort.Tensor('float32', image, [1, 3, LAMA_SIZE, LAMA_SIZE]),
+    mask: new ort.Tensor('float32', modelMask, [1, 1, LAMA_SIZE, LAMA_SIZE])
+  }, download);
   const output = result[session.outputNames[0]]?.data;
-  if (!output || output.length !== count * 3) throw new Error('Inpainting model returned an unexpected result.');
+  if (!output || output.length !== size * 3) throw new Error('Inpainting model returned an unexpected result.');
+
+  const filled = context.createImageData(LAMA_SIZE, LAMA_SIZE);
+  for (let i = 0; i < size; i++) {
+    filled.data[i * 4] = output[i]; filled.data[i * 4 + 1] = output[size + i];
+    filled.data[i * 4 + 2] = output[2 * size + i]; filled.data[i * 4 + 3] = 255;
+  }
+  context.putImageData(filled, 0, 0);
+  const back = document.createElement('canvas');
+  back.width = region.w; back.height = region.h;
+  const backContext = back.getContext('2d', { willReadFrequently: true });
+  backContext.imageSmoothingQuality = 'high';
+  backContext.drawImage(model, 0, 0, LAMA_SIZE, LAMA_SIZE, 0, 0, region.w, region.h);
+  const patch = backContext.getImageData(0, 0, region.w, region.h).data;
+
   const pixels = new Uint8ClampedArray(data);
-  for (let i = 0; i < count; i++) if (mask[i]) {
-    pixels[i * 4] = output[i]; pixels[i * 4 + 1] = output[count + i]; pixels[i * 4 + 2] = output[2 * count + i];
+  for (let y = 0; y < region.h; y++) for (let x = 0; x < region.w; x++) {
+    const i = (region.y + y) * width + region.x + x;
+    if (!hole[i]) continue;
+    const p = (y * region.w + x) * 4;
+    pixels[i * 4] = patch[p]; pixels[i * 4 + 1] = patch[p + 1]; pixels[i * 4 + 2] = patch[p + 2];
   }
   return new ImageData(pixels, width, height);
 }
@@ -243,3 +360,24 @@ export async function stylizeImage(canvas, style, onProgress = () => {}) {
 }
 
 export const modelSize = id => Math.ceil(MODELS[id].bytes / 1048576);
+
+// Bytes held in this site's Cache Storage: our own model cache, the ONNX
+// runtime files and the cache Transformers.js uses for the SAM model.
+export async function modelCacheBytes() {
+  if (!globalThis.caches) return 0;
+  let total = 0;
+  for (const name of await caches.keys()) {
+    const cache = await caches.open(name);
+    for (const request of await cache.keys()) {
+      const response = await cache.match(request);
+      const length = Number(response?.headers.get('content-length'));
+      total += length || (response ? (await response.blob()).size : 0);
+    }
+  }
+  return total;
+}
+
+export async function clearModelCache() {
+  if (!globalThis.caches) return;
+  for (const name of await caches.keys()) await caches.delete(name);
+}
