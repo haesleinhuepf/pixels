@@ -154,6 +154,7 @@ document.querySelectorAll('[data-menu]').forEach(button => button.addEventListen
     setAiMode(1);
     status(id === 'count-menu' ? 'Tap one example object to count.' : 'Tap the object you want to remove.');
   }
+  if (!wasOpen && SAM_MENUS.has(id) && hasImage && !samReady) loadSam();
 }));
 
 $('tool-warp').onclick = () => {
@@ -715,8 +716,8 @@ async function updateSegmentation() {
   } catch (error) { if (request === segmentRequest) status(error.message || 'Segmentation failed.'); }
 }
 
-samButtons('load').forEach(button => button.onclick = async () => {
-  if (!hasImage || samLoading) return;
+async function loadSam() {
+  if (!hasImage || samLoading || samReady) return;
   clearSelection();
   samLoading = true; updateSamButtons();
   try {
@@ -728,7 +729,8 @@ samButtons('load').forEach(button => button.onclick = async () => {
       : 'SAM ready. Tap the object to select it; use Exclude point to tap background.');
   } catch (error) { status(error.message || 'Could not load the SAM model.'); }
   finally { samLoading = false; updateSamButtons(); }
-});
+}
+samButtons('load').forEach(button => button.onclick = loadSam);
 samButtons('positive').forEach(button => button.onclick = () => { setAiMode(1); status('Tap the object to add a positive point.'); });
 samButtons('negative').forEach(button => button.onclick = () => { setAiMode(0); status('Tap the background to add an exclusion point.'); });
 samButtons('clear').forEach(button => button.onclick = () => {
