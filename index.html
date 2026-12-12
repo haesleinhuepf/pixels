@@ -3,6 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <script>try{const s=+localStorage.getItem('guiScale');if(s>=0.5&&s<=2)document.documentElement.style.setProperty('--s',s)}catch{}</script>
   <meta name="theme-color" content="#0b0b14">
   <title>pixels — your pocket image studio</title>
   <link rel="stylesheet" href="style.css">
@@ -161,6 +162,9 @@
     </ul>
     <p><b>Privacy:</b> everything runs in your browser. No images or data are sent to or saved on a server. The gallery lives in this browser's local storage (IndexedDB) and is lost if you clear browser data.
       AI models and runtimes are downloaded once on first use and cached locally.</p>
+    <p><b>GUI size:</b></p>
+    <div class="gui-scale"><input id="gui-scale" type="range" min="50" max="200" step="5" value="100" aria-label="GUI size"><output id="gui-scale-value">100%</output>
+      <button id="gui-scale-reset" class="quiet">Reset</button></div>
     <p><b>Storage used in this browser:</b></p>
     <p class="storage-usage">Models: <span id="storage-models">…</span><br>Pictures: <span id="storage-pictures">…</span></p>
     <div class="storage-actions">

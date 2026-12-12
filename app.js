@@ -229,6 +229,19 @@ $('download').onclick = async () => {
 
 $('tool-info').onclick = () => { $('info').showModal(); updateStorageInfo(); };
 
+// GUI size: scales fonts, paddings and sliders via the --s CSS variable; remembered in localStorage.
+function setGuiScale(percent, save = true) {
+  $('gui-scale').value = percent;
+  $('gui-scale-value').textContent = `${percent}%`;
+  document.documentElement.style.setProperty('--s', percent / 100);
+  if (save) try { localStorage.setItem('guiScale', percent / 100); } catch {}
+}
+setGuiScale(Math.round(100 * (parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--s')) || 1)), false);
+// Apply on release so the slider doesn't jump away from the finger while dragging; show the value live.
+$('gui-scale').oninput = e => { $('gui-scale-value').textContent = `${e.target.value}%`; };
+$('gui-scale').onchange = e => setGuiScale(+e.target.value);
+$('gui-scale-reset').onclick = () => setGuiScale(100);
+
 const formatMB = bytes => `${(bytes / 1048576).toFixed(1)} MB`;
 async function updateStorageInfo() {
   $('storage-models').textContent = $('storage-pictures').textContent = '…';
